@@ -674,4 +674,6 @@ pub fn render_gozen0jino_page(guitardsl_path: &Path, out_dir: &Path, strum_param
         dur_min
     );
     save_and_report(out_dir, "06_gozen0jino_page.wav", &mix_l, &mix_r);
+    save_and_report(out_dir, "06_gozen0jino_page_chords.wav", &rhy_l[..n], &rhy_r[..n]);
+    save_and_report(out_dir, "06_gozen0jino_page_melody.wav", &lead_l[..n], &lead_r[..n]);
 }
