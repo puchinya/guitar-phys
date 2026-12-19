@@ -3,7 +3,9 @@ use std::fs;
 use std::path::Path;
 
 use guitar_phys_core::generated_profiles::{PROFILE_STEEL_DREADNOUGHT, PROFILE_STEEL_FINGERSTYLE};
+use guitar_phys_core::math::Rng;
 use guitar_phys_core::string_wg::{Articulation, PickDirection};
+use guitar_phys_core::strum::{chord_change_lift_sec, plan_strum, StrumParams, StrumStroke};
 use guitar_phys_core::{GuitarEngine, GuitarEvent, GuitarParamId};
 
 use crate::{save_and_report, Timeline, OPEN_STD, SAMPLE_RATE};
@@ -329,7 +331,7 @@ fn pick_melody_position(midi: i32, prev_fret: i32, prev_string: u8) -> (u8, i32)
     best
 }
 
-pub fn render_gozen0jino_page(guitardsl_path: &Path, out_dir: &Path) {
+pub fn render_gozen0jino_page(guitardsl_path: &Path, out_dir: &Path, strum_params: StrumParams) {
     let src = fs::read_to_string(guitardsl_path)
         .unwrap_or_else(|e| panic!("failed to read {}: {}", guitardsl_path.display(), e));
     let song = parse_guitardsl(&src);
@@ -342,6 +344,8 @@ pub fn render_gozen0jino_page(guitardsl_path: &Path, out_dir: &Path) {
     let mut rhythm_tl = Timeline::new();
     let mut lead_tl = Timeline::new();
     let mut rng = HumanRng::new(0x5A17_9C21);
+    let mut strum_rng = Rng::new(0x5720_A619_1219);
+    const BASE_PICK_POS: f32 = 0.21;
 
     let mut t = 0.25f32;
     let mut prev_chord_name = String::new();
@@ -403,10 +407,10 @@ pub fn render_gozen0jino_page(guitardsl_path: &Path, out_dir: &Path) {
                 continue;
             }
 
-            // Mute any previously ringing strings that are muted ('x') in the new chord
-            // or changing fret on chord change so bass notes never bleed across chords.
+            // Natural left-hand chord-change lift gap (tempo-scaled & slightly longer on barre chords like F/Fm/Bm7)
             if chord_name != &prev_chord_name {
-                let release_t = (tok_time - 0.014).max(0.0);
+                let lift_gap = chord_change_lift_sec(&strum_params, eff_bpm, voicing);
+                let release_t = (tok_time - lift_gap).max(0.0);
                 for s_idx in 0..6 {
                     if let Some(old_id) = active_rhythm_ids[s_idx] {
                         if voicing[s_idx].is_none() || voicing[s_idx] != prev_voicing[s_idx] {
@@ -426,19 +430,15 @@ pub fn render_gozen0jino_page(guitardsl_path: &Path, out_dir: &Path) {
             }
 
             let is_down = !tok.up;
-            let jitter_sec = rng.next_bipolar() * 0.0028;
-            let vel_human = 1.0 + rng.next_bipolar() * 0.045;
-
             let base_vel = if tok.accent {
                 (dyn_vel * 1.12).min(0.99)
             } else if tok.palm_mute {
-                dyn_vel * 0.90
+                dyn_vel * 0.88
             } else if !is_down {
                 dyn_vel * 0.80
             } else {
                 dyn_vel
             };
-            let eff_vel = (base_vel * vel_human).clamp(0.28, 0.99);
 
             let art = if tok.fermata {
                 extra_tail_sec = 5.4;
@@ -453,82 +453,39 @@ pub fn render_gozen0jino_page(guitardsl_path: &Path, out_dir: &Path) {
                 Articulation::Normal
             };
 
-            // Acoustic spread timing:
-            // - `.arp` on whole/half notes -> lush slow roll (38-46 ms/string)
-            // - `.arp` on quarter notes -> expressive rolled arpeggio (20-24 ms/string)
-            // - `.pm` -> tight chug (3.0 ms/string)
-            // - normal down/up strum -> crisp 5.2-7.5 ms/string
-            let spread_ms = if tok.fermata {
-                48.0
-            } else if tok.arp {
-                if tok.beats >= 2.0 {
-                    36.0
-                } else {
-                    21.0
-                }
-            } else if tok.palm_mute {
-                3.0
-            } else if tok.beats <= 0.26 {
-                4.2
-            } else if is_down {
-                6.4
-            } else {
-                5.0
+            // Human-simulated strum planning (tempo-synced, velocity-synced, non-linear wrist curve & humanize)
+            let stroke = StrumStroke {
+                voicing,
+                down: is_down,
+                velocity: base_vel,
+                bpm: eff_bpm,
+                duration_beats: tok.beats,
+                articulation: art,
+                is_arp: tok.arp,
+                is_fermata: tok.fermata,
+                soft_thumb: tok.arp && m.dynamic == "p",
             };
+            let plan = plan_strum(&strum_params, &stroke, &mut strum_rng);
 
-            // Realistic string selection:
-            // - Downstrokes sweep all active chord strings (palm mute focuses on lowest 3-4 strings!)
-            // - Upstrokes brush primarily the top 3-4 treble strings so rhythm breathes naturally
-            let order: [usize; 6] = if is_down {
-                [0, 1, 2, 3, 4, 5]
-            } else {
-                [5, 4, 3, 2, 1, 0]
-            };
+            // Apply dynamic stroke-level pick-position shift (accents move bridge-side, soft strokes soundhole-side)
+            let eff_pick_pos = (BASE_PICK_POS + plan.pick_position_delta).clamp(0.05, 0.50);
+            let norm_pick_pos = ((eff_pick_pos - 0.05) / 0.45).clamp(0.0, 1.0);
+            rhythm_tl.push_sec(
+                (tok_time - 0.004).max(0.0),
+                GuitarEvent::ControllerPickPosition(norm_pick_pos),
+            );
 
-            let max_strings = if tok.palm_mute {
-                4
-            } else if !is_down && !tok.arp {
-                4
-            } else {
-                6
-            };
-
-            let mut step = 0usize;
-            for &idx in &order {
-                if step >= max_strings {
-                    break;
-                }
-                if let Some(fret) = voicing[idx] {
-                    let string_num = (6 - idx) as u8;
-                    let dt = (step as f32) * spread_ms * 0.001;
-                    let str_weight = if is_down {
-                        if tok.arp {
-                            0.94 + 0.02 * (step as f32)
-                        } else {
-                            1.02 - 0.035 * (step as f32)
-                        }
-                    } else {
-                        0.96 - 0.11 * (step as f32)
-                    };
-                    let dir = if tok.arp && m.dynamic == "p" {
-                        PickDirection::Thumb
-                    } else if is_down {
-                        PickDirection::Down
-                    } else {
-                        PickDirection::Up
-                    };
-                    let id = rhythm_tl.note(
-                        (tok_time + dt + jitter_sec).max(0.0),
-                        None,
-                        string_num,
-                        fret,
-                        (eff_vel * str_weight).clamp(0.18, 0.99),
-                        art,
-                        dir,
-                    );
-                    active_rhythm_ids[idx] = Some(id);
-                    step += 1;
-                }
+            for hit in plan.as_slice() {
+                let id = rhythm_tl.note(
+                    (tok_time + hit.offset_sec).max(0.0),
+                    None,
+                    hit.string,
+                    hit.fret,
+                    hit.velocity,
+                    art,
+                    hit.direction,
+                );
+                active_rhythm_ids[hit.voicing_idx] = Some(id);
             }
 
             tied_from_prev = tok.tie_out;
@@ -645,30 +602,34 @@ pub fn render_gozen0jino_page(guitardsl_path: &Path, out_dir: &Path) {
 
     let total_sec = t + extra_tail_sec;
 
-    // Render Guitar 1: Rhythm Steel Dreadnought
+    // Render Guitar 1: Rhythm Steel Dreadnought (FSX5-balanced warm wooden strumming, clean pick attack)
     let (rhy_l, rhy_r) = rhythm_tl.render(
         &PROFILE_STEEL_DREADNOUGHT,
         |eng: &mut GuitarEngine| {
-            eng.set_plain_parameter(GuitarParamId::PickPosition, 0.18);
-            eng.set_plain_parameter(GuitarParamId::PickHardness, 0.60);
-            eng.set_plain_parameter(GuitarParamId::PickNoise, 0.48);
-            eng.set_plain_parameter(GuitarParamId::SqueakLevel, 0.36);
-            eng.set_plain_parameter(GuitarParamId::StereoWidth, 0.56);
+            eng.set_plain_parameter(GuitarParamId::PickPosition, 0.21);
+            eng.set_plain_parameter(GuitarParamId::PickHardness, 0.54);
+            eng.set_plain_parameter(GuitarParamId::PickNoise, 0.22);
+            eng.set_plain_parameter(GuitarParamId::SqueakLevel, 0.12);
+            eng.set_plain_parameter(GuitarParamId::SympatheticLevel, 0.48);
+            eng.set_plain_parameter(GuitarParamId::StereoWidth, 0.60);
         },
         total_sec,
     );
 
-    // Render Guitar 2: Lead Steel Fingerstyle OM (warm hybrid-picked singing lead)
+    // Render Guitar 2: Lead Steel Fingerstyle OM (Yamaha FSX5-inspired singing mahogany/spruce lead)
     let (lead_l, lead_r) = lead_tl.render(
         &PROFILE_STEEL_FINGERSTYLE,
         |eng: &mut GuitarEngine| {
-            eng.set_plain_parameter(GuitarParamId::FingerMix, 0.46);
-            eng.set_plain_parameter(GuitarParamId::PickPosition, 0.24);
-            eng.set_plain_parameter(GuitarParamId::PickHardness, 0.50);
-            eng.set_plain_parameter(GuitarParamId::BodyBrightness, 0.64);
+            eng.set_plain_parameter(GuitarParamId::FingerMix, 0.50);
+            eng.set_plain_parameter(GuitarParamId::PickPosition, 0.25);
+            eng.set_plain_parameter(GuitarParamId::PickHardness, 0.46);
+            eng.set_plain_parameter(GuitarParamId::PickNoise, 0.12);
+            eng.set_plain_parameter(GuitarParamId::SqueakLevel, 0.10);
+            eng.set_plain_parameter(GuitarParamId::SympatheticLevel, 0.52);
+            eng.set_plain_parameter(GuitarParamId::BodyBrightness, 0.60);
             eng.set_plain_parameter(GuitarParamId::VibratoRate, 5.1);
             eng.set_plain_parameter(GuitarParamId::VibratoDepth, 16.0);
-            eng.set_plain_parameter(GuitarParamId::StereoWidth, 0.52);
+            eng.set_plain_parameter(GuitarParamId::StereoWidth, 0.56);
         },
         total_sec,
     );

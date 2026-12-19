@@ -36,5 +36,8 @@ node tests/wasm/abi-conformance.test.mjs
 cargo run --release -p guitar-phys-cli
 
 # Render a specific .guitardsl file only (chords + melody acoustic guitar duo)
-cargo run --release -p guitar-phys-cli -- --song ../vscode-guitar-dsl/samples/sample_gozen0jino_page.guitardsl
+cargo run --release -p guitar-phys-cli -- \
+  --song ../vscode-guitar-dsl/samples/sample_gozen0jino_page.guitardsl \
+  --strum-speed 0.50 --strum-tempo-sync 0.70 --strum-vel-speed 0.60 \
+  --strum-curve 0.25 --strum-up-strings 4 --strum-humanize 0.35 --chord-change-gap 0.40
 ```

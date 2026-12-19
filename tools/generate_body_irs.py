@@ -29,19 +29,20 @@ def band_target_gain(freq: float, kind: str) -> float:
         return 0.04 * (freq / 55.0) ** 3
 
     if kind == "steel_dreadnought":
-        # Tight A0 low-end, warm mahogany/spruce 200-450 Hz wood chest, crisp phosphor-bronze air
-        a0_f, t1_f, b1_f = 98.0, 194.0, 248.0
-        a0_db, dip_db, t1_db = 3.5, -4.6, 5.2
-        mid_scoop_db, shimmer_db, air_cut_hz = -3.0, 2.5, 8400.0
+        # Balanced spruce/mahogany-rosewood dreadnought: tight A0, rich 200-1400 Hz wood bloom, golden bronze bell, silky top
+        a0_f, t1_f, b1_f = 98.0, 194.0, 252.0
+        a0_db, dip_db, t1_db = 3.2, -3.6, 4.6
+        mid_wood_db, shimmer_db, air_cut_hz = 2.2, 2.0, 6200.0
     elif kind == "steel_fingerstyle":
-        # Yamaha FSX5 / OM-inspired A.R.E. Sitka Spruce + Solid Mahogany studio-mic voicing
-        a0_f, t1_f, b1_f = 102.0, 204.0, 262.0
-        a0_db, dip_db, t1_db = 3.2, -3.8, 5.5
-        mid_scoop_db, shimmer_db, air_cut_hz = -2.0, 2.4, 8800.0
+        # Yamaha FSX5-inspired All-Solid A.R.E. Sitka Spruce + Solid Mahogany Concert Body:
+        # Forward golden mahogany midrange (400-1500 Hz), sweet spruce chime, velvety condenser mic top (zero 5.5kHz hiss!)
+        a0_f, t1_f, b1_f = 102.0, 204.0, 266.0
+        a0_db, dip_db, t1_db = 2.8, -3.0, 4.8
+        mid_wood_db, shimmer_db, air_cut_hz = 3.2, 1.8, 6000.0
     else:  # steel_bright_pick
-        a0_f, t1_f, b1_f = 99.0, 196.0, 250.0
-        a0_db, dip_db, t1_db = 2.8, -4.4, 4.2
-        mid_scoop_db, shimmer_db, air_cut_hz = -3.2, 3.6, 9600.0
+        a0_f, t1_f, b1_f = 99.0, 196.0, 254.0
+        a0_db, dip_db, t1_db = 2.6, -3.8, 3.8
+        mid_wood_db, shimmer_db, air_cut_hz = 1.6, 3.0, 7400.0
 
     # Log-frequency smooth bell contributions (in dB)
     def bell_db(f: float, fc: float, width_oct: float, gain_db: float) -> float:
@@ -58,17 +59,16 @@ def band_target_gain(freq: float, kind: str) -> float:
     db += bell_db(freq, math.sqrt(a0_f * t1_f), 0.22, dip_db)
     # Main top monopole T(1,1) + back coupling B1 wooden chest warmth
     db += bell_db(freq, t1_f, 0.28, t1_db)
-    db += bell_db(freq, b1_f, 0.26, t1_db * 0.62)
-    # Warm lower-mid wood fullness (300-550 Hz)
-    db += bell_db(freq, 390.0, 0.45, 1.8)
-    # Natural acoustic guitar nasal/piezo-quack scoop (950-1650 Hz)
-    db += bell_db(freq, 1220.0, 0.55, mid_scoop_db)
-    # Spruce top-plate shimmer & pick articulation (2.6-5.6 kHz)
-    db += bell_db(freq, 3600.0, 0.62, shimmer_db)
-    # Condenser microphone silky HF rolloff
-    if freq > air_cut_hz * 0.65:
+    db += bell_db(freq, b1_f, 0.28, t1_db * 0.65)
+    # Golden all-solid mahogany/spruce midrange projection (420-1600 Hz — core of FSX5 resonance!)
+    db += bell_db(freq, 580.0, 0.58, mid_wood_db)
+    db += bell_db(freq, 1180.0, 0.55, mid_wood_db * 0.78)
+    # Singing phosphor-bronze bell clarity (2.0-3.8 kHz) without high-frequency hiss
+    db += bell_db(freq, 2650.0, 0.55, shimmer_db)
+    # Condenser microphone silky HF rolloff above air_cut_hz (eliminates hissy pick-noise amplification)
+    if freq > air_cut_hz * 0.60:
         ratio = freq / air_cut_hz
-        db -= 10.0 * math.log10(1.0 + ratio ** 3.2)
+        db -= 11.5 * math.log10(1.0 + ratio ** 3.6)
 
     return 10.0 ** (db / 20.0)
 
@@ -124,9 +124,10 @@ def synthesize_body_ir(kind: str, seed: int) -> tuple[list[float], list[float]]:
     while f < 11_400.0:
         step_hz = max(10.0, min(36.0, 8.5 + 0.0056 * f))
         freq = f + rng.uniform(-0.34, 0.34) * step_hz
-        # Slightly higher wooden modal ring Q (15 at 800 Hz -> 6.2 at 8 kHz) for rich acoustic bloom
-        q_base = 15.0 * ((800.0 / max(freq, 400.0)) ** 0.30)
-        q = max(5.2, min(20.0, q_base * rng.uniform(0.78, 1.28)))
+        # Realistic spruce wood damping: Q falls smoothly with frequency so >2.5 kHz decays cleanly in <5 ms
+        # (prevents granular/hissy HF ringing in the Body IR tail while low wood modes bloom richly for 50-80 ms!)
+        q_base = 11.5 * ((800.0 / max(freq, 400.0)) ** 0.48)
+        q = max(3.6, min(14.0, q_base * rng.uniform(0.80, 1.22)))
 
         # Envelope gain shaped by calibrated acoustic guitar body transfer curve
         env_g = band_target_gain(freq, kind)
@@ -181,38 +182,21 @@ def synthesize_body_ir(kind: str, seed: int) -> tuple[list[float], list[float]]:
         if n + 6 < IR_LEN:
             ir_r[n + 6] += direct_gain * pulse * 0.92
 
-    # 4. Close-mic wooden studio early reflections (7..64 ms, folded smoothly into 85ms IR)
-    er_spec = [
-        # (delay_ms_l, delay_ms_r, gain)
-        (6.8,  7.6,  0.12),
-        (11.4, 10.5, -0.10),
-        (17.2, 18.4, 0.085),
-        (24.6, 23.1, -0.070),
-        (33.5, 35.2, 0.055),
-        (45.8, 43.9, -0.042),
-        (59.4, 61.7, 0.030),
-    ]
-    base_l = list(ir_l)
-    base_r = list(ir_r)
-    # Lowpass the reflections gently (~3.4 kHz) like a warm wooden recording room
-    a_er = math.exp(-2.0 * math.pi * 3400.0 / SR)
-    lp_l = [0.0] * IR_LEN
-    lp_r = [0.0] * IR_LEN
+    # 4. Warm low-passed wood-cabinet body bloom only (NO raw HF slap-echo copies that cause granular strum noise!
+    # Smooth room ambience is handled cleanly by the diffused 4ch Hadamard FDN in BodyConvolver.)
+    # Apply gentle time-varying lowpass darkening on the tail (> 10 ms) matching real spruce/mahogany wood radiation.
+    a_tail = math.exp(-2.0 * math.pi * 1400.0 / SR)
     st_l = 0.0
     st_r = 0.0
     for n in range(IR_LEN):
-        st_l = (1.0 - a_er) * base_l[n] + a_er * st_l
-        st_r = (1.0 - a_er) * base_r[n] + a_er * st_r
-        lp_l[n] = st_l
-        lp_r[n] = st_r
-    for dl_ms, dr_ms, g in er_spec:
-        dl = int(round(dl_ms * 0.001 * SR))
-        dr = int(round(dr_ms * 0.001 * SR))
-        for n in range(IR_LEN):
-            if n + dl < IR_LEN:
-                ir_l[n + dl] += g * lp_r[n]
-            if n + dr < IR_LEN:
-                ir_r[n + dr] += g * lp_l[n]
+        st_l = (1.0 - a_tail) * ir_l[n] + a_tail * st_l
+        st_r = (1.0 - a_tail) * ir_r[n] + a_tail * st_r
+        # Blend smoothly from crisp full-band wood attack (0..4 ms) -> pure warm wood body resonance (>12 ms)
+        t_ms = n / (SR * 0.001)
+        if t_ms > 4.0:
+            blend = min(1.0, (t_ms - 4.0) / 10.0)
+            ir_l[n] = ir_l[n] * (1.0 - blend) + st_l * blend
+            ir_r[n] = ir_r[n] * (1.0 - blend) + st_r * blend
 
     # 5. Smooth 1/2-octave spectral envelope calibration:
     # Preserves 100% of fine 280-mode wooden resonance texture, bending-wave phase dispersion,

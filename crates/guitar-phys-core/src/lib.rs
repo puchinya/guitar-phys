@@ -8,6 +8,7 @@ pub mod generated_profiles;
 pub mod math;
 pub mod profile;
 pub mod string_wg;
+pub mod strum;
 
 use allocator::StringAllocator;
 use body_convolver::BodyConvolver;
@@ -16,6 +17,7 @@ use generated_profiles::{profile_by_id, PROFILE_STEEL_DREADNOUGHT};
 use math::{abs_f32, clamp, exp_f32, sanitize, tanh_f32, Rng};
 use profile::{GuitarProfile, STRING_COUNT};
 use string_wg::{Articulation, GlobalStringParams, PhysicalString, PickDirection, PluckParams};
+use strum::StrumParams;
 
 /// Standard open-string MIDI pitches ordered from String 1 (high) to String 6 (low).
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -80,6 +82,13 @@ pub enum GuitarParamId {
     MicBlend = 24,
     VibratoRate = 25,
     VibratoDepth = 26,
+    StrumSpeed = 27,
+    StrumTempoSync = 28,
+    StrumVelSpeed = 29,
+    StrumCurve = 30,
+    StrumUpStrings = 31,
+    StrumHumanize = 32,
+    ChordChangeGap = 33,
 }
 
 impl GuitarParamId {
@@ -111,6 +120,13 @@ impl GuitarParamId {
             24 => Some(Self::MicBlend),
             25 => Some(Self::VibratoRate),
             26 => Some(Self::VibratoDepth),
+            27 => Some(Self::StrumSpeed),
+            28 => Some(Self::StrumTempoSync),
+            29 => Some(Self::StrumVelSpeed),
+            30 => Some(Self::StrumCurve),
+            31 => Some(Self::StrumUpStrings),
+            32 => Some(Self::StrumHumanize),
+            33 => Some(Self::ChordChangeGap),
             _ => None,
         }
     }
@@ -190,6 +206,7 @@ struct EngineParameters {
     mic_blend: f32,
     vibrato_rate: f32,
     vibrato_depth: f32,
+    strum: StrumParams,
 }
 
 impl EngineParameters {
@@ -221,6 +238,7 @@ impl EngineParameters {
             mic_blend: 0.48,
             vibrato_rate: 5.4,
             vibrato_depth: 22.0,
+            strum: StrumParams::default_const(),
         }
     }
 }
@@ -388,7 +406,20 @@ impl GuitarEngine {
             }
             GuitarParamId::VibratoRate => self.params.vibrato_rate = clamp(v, 1.0, 10.0),
             GuitarParamId::VibratoDepth => self.params.vibrato_depth = clamp(v, 0.0, 80.0),
+            GuitarParamId::StrumSpeed => self.params.strum.strum_speed = clamp(v, 0.0, 1.0),
+            GuitarParamId::StrumTempoSync => self.params.strum.strum_tempo_sync = clamp(v, 0.0, 1.0),
+            GuitarParamId::StrumVelSpeed => self.params.strum.strum_vel_speed = clamp(v, 0.0, 1.0),
+            GuitarParamId::StrumCurve => self.params.strum.strum_curve = clamp(v, -1.0, 1.0),
+            GuitarParamId::StrumUpStrings => {
+                self.params.strum.strum_up_strings = ((v + 0.5) as i32).clamp(2, 6) as u8;
+            }
+            GuitarParamId::StrumHumanize => self.params.strum.strum_humanize = clamp(v, 0.0, 1.0),
+            GuitarParamId::ChordChangeGap => self.params.strum.chord_change_gap = clamp(v, 0.0, 1.0),
         }
+    }
+
+    pub fn strum_params(&self) -> StrumParams {
+        self.params.strum
     }
 
     pub fn effective_open_midi(&self) -> [f32; STRING_COUNT] {
@@ -587,6 +618,7 @@ impl GuitarEngine {
             cc_let_ring: self.cc_let_ring,
         };
         let symp_gain = self.profile.bridge.sympathetic_return * self.params.sympathetic_level;
+        let symp_lp_a = math::one_pole_coeff(1500.0, self.sample_rate);
         let target_gain = self.params.master_gain;
         let gain_alpha = 1.0 - math::one_pole_coeff(80.0, self.sample_rate);
         // Ultra-clean true-RMS optical acoustic leveler (28 ms RMS integration -> ZERO bass-cycle ripple,
@@ -628,7 +660,9 @@ impl GuitarEngine {
                 bridge_sum += bf;
                 tap_sum += tap;
             }
-            self.last_bridge_bus = sanitize(bridge_sum);
+            // Low-passed wooden bridge bus for warm, musical sympathetic string resonance (zero HF feedback)
+            self.last_bridge_bus =
+                sanitize((1.0 - symp_lp_a) * bridge_sum + symp_lp_a * self.last_bridge_bus);
 
             let (bl, br) = self.body.process_sample(bridge_sum, tap_sum);
             self.gain_smooth += (target_gain - self.gain_smooth) * gain_alpha;
@@ -919,6 +953,80 @@ mod tests {
             max_step < 0.35,
             "loud 6-string strum had waveform discontinuity glitch: max_step={}",
             max_step
+        );
+    }
+
+    #[test]
+    fn test_repluck_noteoff_and_sympathetic_zero_chatter() {
+        let mut eng = GuitarEngine::new(&PROFILE_STEEL_DREADNOUGHT);
+        eng.prepare(48_000.0, 128);
+        eng.reset(99);
+        let mut l = vec![0.0f32; 14_400];
+        let mut r = vec![0.0f32; 14_400];
+
+        // Pluck strings 5 & 4 (leaving strings 6, 3, 2, 1 inactive -> tests sympathetic zero-chatter)
+        eng.handle_event(GuitarEvent::NoteOn {
+            event_id: 1,
+            pitch_semitones: 45.0,
+            velocity: 0.85,
+            articulation: Articulation::Normal,
+            string: Some(5),
+            fret: Some(0),
+            pick_direction: PickDirection::Down,
+            harmonic_node: 0,
+        });
+        eng.handle_event(GuitarEvent::NoteOn {
+            event_id: 2,
+            pitch_semitones: 52.0,
+            velocity: 0.82,
+            articulation: Articulation::Normal,
+            string: Some(4),
+            fret: Some(2),
+            pick_direction: PickDirection::Down,
+            harmonic_node: 0,
+        });
+        eng.process_block(&mut l[0..4800], &mut r[0..4800]);
+
+        // Same-fret re-pluck on string 5 + NoteOff on string 4 (tests both step-click & delay_y jump fixes)
+        eng.handle_event(GuitarEvent::NoteOn {
+            event_id: 3,
+            pitch_semitones: 45.0,
+            velocity: 0.85,
+            articulation: Articulation::Normal,
+            string: Some(5),
+            fret: Some(0),
+            pick_direction: PickDirection::Down,
+            harmonic_node: 0,
+        });
+        eng.handle_event(GuitarEvent::NoteOff {
+            event_id: 2,
+            release_velocity: 0.5,
+        });
+        eng.process_block(&mut l[4800..9600], &mut r[4800..9600]);
+
+        // Fret change on string 5 (A2 -> C3)
+        eng.handle_event(GuitarEvent::NoteOn {
+            event_id: 4,
+            pitch_semitones: 48.0,
+            velocity: 0.85,
+            articulation: Articulation::Normal,
+            string: Some(5),
+            fret: Some(3),
+            pick_direction: PickDirection::Down,
+            harmonic_node: 0,
+        });
+        eng.process_block(&mut l[9600..14_400], &mut r[9600..14_400]);
+
+        let mut max_d3 = 0.0f32;
+        for i in 3..l.len() {
+            let d3l = (l[i] - 3.0 * l[i - 1] + 3.0 * l[i - 2] - l[i - 3]).abs();
+            let d3r = (r[i] - 3.0 * r[i - 1] + 3.0 * r[i - 2] - r[i - 3]).abs();
+            max_d3 = max_d3.max(d3l).max(d3r);
+        }
+        assert!(
+            max_d3 < 0.025,
+            "detected micro-click or sympathetic chatter: max|d3|={}",
+            max_d3
         );
     }
 }

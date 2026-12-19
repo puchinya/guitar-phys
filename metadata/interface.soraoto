@@ -53,4 +53,13 @@ plugin interface GuitarPhys {
   parameter mic_blend: Norm { id: 24 default: 0.48 range: 0.0..1.0 automation: sample_accurate modulation: control }
   parameter vibrato_rate: Hz { id: 25 default: 5.4hz range: 1.0hz..10.0hz scale: linear automation: sample_accurate modulation: control }
   parameter vibrato_depth: Cent { id: 26 default: 22.0 range: 0.0..80.0 automation: sample_accurate modulation: control }
+
+  // Human chord strumming
+  parameter strum_speed: Norm { id: 27 default: 0.50 range: 0.0..1.0 automation: sample_accurate modulation: control }
+  parameter strum_tempo_sync: Norm { id: 28 default: 0.70 range: 0.0..1.0 automation: sample_accurate modulation: control }
+  parameter strum_vel_speed: Norm { id: 29 default: 0.60 range: 0.0..1.0 automation: sample_accurate modulation: control }
+  parameter strum_curve: Norm { id: 30 default: 0.25 range: -1.0..1.0 automation: sample_accurate modulation: control }
+  parameter strum_up_strings: Int { id: 31 default: 4 range: 2..6 automation: none modulation: none }
+  parameter strum_humanize: Norm { id: 32 default: 0.35 range: 0.0..1.0 automation: sample_accurate modulation: control }
+  parameter chord_change_gap: Norm { id: 33 default: 0.40 range: 0.0..1.0 automation: sample_accurate modulation: control }
 }

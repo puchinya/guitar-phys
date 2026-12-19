@@ -7,8 +7,10 @@ use std::path::Path;
 use guitar_phys_core::generated_profiles::{
     PROFILE_STEEL_BRIGHT_PICK, PROFILE_STEEL_DREADNOUGHT, PROFILE_STEEL_FINGERSTYLE,
 };
+use guitar_phys_core::math::Rng;
 use guitar_phys_core::profile::GuitarProfile;
 use guitar_phys_core::string_wg::{Articulation, PickDirection};
+use guitar_phys_core::strum::{chord_change_lift_sec, plan_strum, StrumParams, StrumStroke};
 use guitar_phys_core::{GuitarEngine, GuitarEvent, GuitarParamId};
 
 pub(crate) const SAMPLE_RATE: f32 = 48_000.0;
@@ -92,6 +94,56 @@ impl Timeline {
             );
         }
         id
+    }
+
+    /// Human-simulated chord strum driven by `StrumParams` (tempo-synced speed, wrist acceleration curve,
+    /// velocity-to-speed & pick-position coupling, treble-focused upstrokes, and barre chord lift gap).
+    pub(crate) fn strum_human(
+        &mut self,
+        start_sec: f32,
+        params: &StrumParams,
+        stroke: &StrumStroke,
+        rng: &mut Rng,
+    ) {
+        if stroke.voicing != self.active_frets {
+            let lift = chord_change_lift_sec(params, stroke.bpm, stroke.voicing);
+            let release_t = (start_sec - lift).max(0.0);
+            for idx in 0..6 {
+                if let Some(old_id) = self.active_ids[idx] {
+                    if stroke.voicing[idx].is_none() || stroke.voicing[idx] != self.active_frets[idx] {
+                        self.push_sec(
+                            release_t,
+                            GuitarEvent::NoteOff {
+                                event_id: old_id,
+                                release_velocity: 0.45,
+                            },
+                        );
+                        self.active_ids[idx] = None;
+                    }
+                }
+            }
+            self.active_frets = stroke.voicing;
+        }
+
+        let plan = plan_strum(params, stroke, rng);
+        let eff_pos = (0.20 + plan.pick_position_delta).clamp(0.05, 0.50);
+        let norm_pos = ((eff_pos - 0.05) / 0.45).clamp(0.0, 1.0);
+        self.push_sec(
+            (start_sec - 0.003).max(0.0),
+            GuitarEvent::ControllerPickPosition(norm_pos),
+        );
+        for hit in plan.as_slice() {
+            let id = self.note(
+                (start_sec + hit.offset_sec).max(0.0),
+                None,
+                hit.string,
+                hit.fret,
+                hit.velocity,
+                stroke.articulation,
+                hit.direction,
+            );
+            self.active_ids[hit.voicing_idx] = Some(id);
+        }
     }
 
     /// Strum a 6-string voicing `[s6, s5, s4, s3, s2, s1]` (`None` = muted string).
@@ -309,8 +361,9 @@ fn render_01_open_strings_and_scale(out_dir: &Path) {
     save_and_report(out_dir, "01_open_strings_and_scale.wav", &l, &r);
 }
 
-fn render_02_acoustic_8beat_strum(out_dir: &Path) {
+fn render_02_acoustic_8beat_strum(out_dir: &Path, strum_params: StrumParams) {
     let mut tl = Timeline::new();
+    let mut strum_rng = Rng::new(0x0208_BE47_1040);
     let bpm = 104.0f32;
     let eighth = 30.0 / bpm;
 
@@ -323,31 +376,37 @@ fn render_02_acoustic_8beat_strum(out_dir: &Path) {
     let prog = [c_maj, g_maj, a_min, f_maj, c_maj, g_maj, c_maj];
     let mut t = 0.20f32;
 
+    let make_stroke = |voicing, down, velocity, duration_beats, articulation, is_arp| StrumStroke {
+        voicing,
+        down,
+        velocity,
+        bpm,
+        duration_beats,
+        articulation,
+        is_arp,
+        is_fermata: false,
+        soft_thumb: false,
+    };
+
     for (bar_idx, &chord) in prog.iter().enumerate() {
         if bar_idx == prog.len() - 1 {
-            // Final ringing bar with gentle arpeggiated strum
-            tl.strum(t, chord, true, 0.88, 12.0, Articulation::LetRing);
+            // Final ringing bar with gentle arpeggiated roll
+            let s = make_stroke(chord, true, 0.86, 4.0, Articulation::LetRing, true);
+            tl.strum_human(t, &strum_params, &s, &mut strum_rng);
             t += eighth * 8.0;
             break;
         }
-        // Classic 8-beat strum pattern: D - D U - U D U (with brush on beat 4.5 on odd bars)
-        // Beat 1: Down accent
-        tl.strum(t, chord, true, 0.90, 5.5, Articulation::Accent);
-        // Beat 2: Down
-        tl.strum(t + eighth * 2.0, chord, true, 0.78, 5.0, Articulation::Normal);
-        // Beat 2.5: Up
-        tl.strum(t + eighth * 3.0, chord, false, 0.68, 4.2, Articulation::Normal);
-        // Beat 3.5: Up (syncopated tie across beat 3)
-        tl.strum(t + eighth * 5.0, chord, false, 0.70, 4.2, Articulation::Normal);
-        // Beat 4: Down or Brush
+        // Classic 8-beat strum pattern: D - D U - U D U (with brush on beat 4 on odd bars)
+        tl.strum_human(t, &strum_params, &make_stroke(chord, true, 0.90, 1.0, Articulation::Accent, false), &mut strum_rng);
+        tl.strum_human(t + eighth * 2.0, &strum_params, &make_stroke(chord, true, 0.78, 0.5, Articulation::Normal, false), &mut strum_rng);
+        tl.strum_human(t + eighth * 3.0, &strum_params, &make_stroke(chord, false, 0.68, 1.0, Articulation::Normal, false), &mut strum_rng);
+        tl.strum_human(t + eighth * 5.0, &strum_params, &make_stroke(chord, false, 0.70, 0.5, Articulation::Normal, false), &mut strum_rng);
         if bar_idx % 2 == 1 {
-            tl.strum(t + eighth * 6.0, chord, true, 0.76, 3.0, Articulation::Brush);
+            tl.strum_human(t + eighth * 6.0, &strum_params, &make_stroke(chord, true, 0.76, 0.5, Articulation::Brush, false), &mut strum_rng);
         } else {
-            tl.strum(t + eighth * 6.0, chord, true, 0.82, 5.0, Articulation::Normal);
+            tl.strum_human(t + eighth * 6.0, &strum_params, &make_stroke(chord, true, 0.82, 0.5, Articulation::Normal, false), &mut strum_rng);
         }
-        // Beat 4.5: Up
-        tl.strum(t + eighth * 7.0, chord, false, 0.66, 4.0, Articulation::Normal);
-        // Clean chord change mute right before bar 4 -> 5
+        tl.strum_human(t + eighth * 7.0, &strum_params, &make_stroke(chord, false, 0.66, 0.5, Articulation::Normal, false), &mut strum_rng);
         if bar_idx == 3 {
             tl.damper(t + eighth * 7.75);
         }
@@ -561,29 +620,97 @@ fn render_05_techniques_showcase(out_dir: &Path) {
     save_and_report(out_dir, "05_techniques_showcase.wav", &l, &r);
 }
 
+fn parse_strum_cli_args(args: &[String]) -> (Option<String>, StrumParams) {
+    let mut song_only: Option<String> = None;
+    let mut sp = StrumParams::default();
+    let mut i = 1usize;
+    while i < args.len() {
+        let next_f32 = |idx: usize| -> Option<f32> { args.get(idx)?.parse().ok() };
+        match args[i].as_str() {
+            "--song" => {
+                if let Some(p) = args.get(i + 1) {
+                    song_only = Some(p.clone());
+                    i += 2;
+                    continue;
+                }
+            }
+            "--strum-speed" => {
+                if let Some(v) = next_f32(i + 1) {
+                    sp.strum_speed = v.clamp(0.0, 1.0);
+                    i += 2;
+                    continue;
+                }
+            }
+            "--strum-tempo-sync" => {
+                if let Some(v) = next_f32(i + 1) {
+                    sp.strum_tempo_sync = v.clamp(0.0, 1.0);
+                    i += 2;
+                    continue;
+                }
+            }
+            "--strum-vel-speed" => {
+                if let Some(v) = next_f32(i + 1) {
+                    sp.strum_vel_speed = v.clamp(0.0, 1.0);
+                    i += 2;
+                    continue;
+                }
+            }
+            "--strum-curve" => {
+                if let Some(v) = next_f32(i + 1) {
+                    sp.strum_curve = v.clamp(-1.0, 1.0);
+                    i += 2;
+                    continue;
+                }
+            }
+            "--strum-up-strings" => {
+                if let Some(v) = next_f32(i + 1) {
+                    sp.strum_up_strings = (v.round() as i32).clamp(2, 6) as u8;
+                    i += 2;
+                    continue;
+                }
+            }
+            "--strum-humanize" => {
+                if let Some(v) = next_f32(i + 1) {
+                    sp.strum_humanize = v.clamp(0.0, 1.0);
+                    i += 2;
+                    continue;
+                }
+            }
+            "--chord-change-gap" => {
+                if let Some(v) = next_f32(i + 1) {
+                    sp.chord_change_gap = v.clamp(0.0, 1.0);
+                    i += 2;
+                    continue;
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    (song_only, sp)
+}
+
 fn main() {
     let out_dir = Path::new("samples_out");
     fs::create_dir_all(out_dir).expect("create samples_out");
     let args: Vec<String> = std::env::args().collect();
-    if args.len() >= 2 && args[1] == "--song" {
-        let song_path = args
-            .get(2)
-            .map(Path::new)
-            .unwrap_or_else(|| Path::new("../vscode-guitar-dsl/samples/sample_gozen0jino_page.guitardsl"));
-        song_guitardsl::render_gozen0jino_page(song_path, out_dir);
+    let (song_only, strum_params) = parse_strum_cli_args(&args);
+
+    if let Some(song_path) = song_only {
+        song_guitardsl::render_gozen0jino_page(Path::new(&song_path), out_dir, strum_params);
         return;
     }
 
     println!("Rendering GuitarPhys acoustic guitar samples (48 kHz / 16-bit stereo)...");
     render_01_open_strings_and_scale(out_dir);
-    render_02_acoustic_8beat_strum(out_dir);
+    render_02_acoustic_8beat_strum(out_dir, strum_params);
     render_03_fingerstyle_arpeggio(out_dir);
     render_04_palm_mute_and_cutting(out_dir);
     render_05_techniques_showcase(out_dir);
 
     let default_song = Path::new("../vscode-guitar-dsl/samples/sample_gozen0jino_page.guitardsl");
     if default_song.exists() {
-        song_guitardsl::render_gozen0jino_page(default_song, out_dir);
+        song_guitardsl::render_gozen0jino_page(default_song, out_dir, strum_params);
     }
     println!("Done. Files written to {}/", out_dir.display());
 }
