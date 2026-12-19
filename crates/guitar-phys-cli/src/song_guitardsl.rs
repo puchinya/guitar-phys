@@ -345,7 +345,7 @@ pub fn render_gozen0jino_page(guitardsl_path: &Path, out_dir: &Path, strum_param
     let mut lead_tl = Timeline::new();
     let mut rng = HumanRng::new(0x5A17_9C21);
     let mut strum_rng = Rng::new(0x5720_A619_1219);
-    const BASE_PICK_POS: f32 = 0.21;
+    const BASE_PICK_POS: f32 = 0.24;
 
     let mut t = 0.25f32;
     let mut prev_chord_name = String::new();
@@ -602,34 +602,37 @@ pub fn render_gozen0jino_page(guitardsl_path: &Path, out_dir: &Path, strum_param
 
     let total_sec = t + extra_tail_sec;
 
-    // Render Guitar 1: Rhythm Steel Dreadnought (FSX5-balanced warm wooden strumming, clean pick attack)
+    // Render Guitar 1: Rhythm Steel Dreadnought (warm studio-miked spruce/mahogany strumming)
     let (rhy_l, rhy_r) = rhythm_tl.render(
         &PROFILE_STEEL_DREADNOUGHT,
         |eng: &mut GuitarEngine| {
-            eng.set_plain_parameter(GuitarParamId::PickPosition, 0.21);
-            eng.set_plain_parameter(GuitarParamId::PickHardness, 0.54);
-            eng.set_plain_parameter(GuitarParamId::PickNoise, 0.22);
-            eng.set_plain_parameter(GuitarParamId::SqueakLevel, 0.12);
-            eng.set_plain_parameter(GuitarParamId::SympatheticLevel, 0.48);
-            eng.set_plain_parameter(GuitarParamId::StereoWidth, 0.60);
+            eng.set_plain_parameter(GuitarParamId::PickPosition, 0.24);
+            eng.set_plain_parameter(GuitarParamId::PickHardness, 0.48);
+            eng.set_plain_parameter(GuitarParamId::PickNoise, 0.14);
+            eng.set_plain_parameter(GuitarParamId::SqueakLevel, 0.08);
+            eng.set_plain_parameter(GuitarParamId::SympatheticLevel, 0.40);
+            eng.set_plain_parameter(GuitarParamId::BodyAirResonance, 0.70);
+            eng.set_plain_parameter(GuitarParamId::BodyBrightness, 0.56);
+            eng.set_plain_parameter(GuitarParamId::StereoWidth, 0.56);
         },
         total_sec,
     );
 
-    // Render Guitar 2: Lead Steel Fingerstyle OM (Yamaha FSX5-inspired singing mahogany/spruce lead)
+    // Render Guitar 2: Lead Steel Fingerstyle OM (warm intimate solo fingerstyle acoustic lead)
     let (lead_l, lead_r) = lead_tl.render(
         &PROFILE_STEEL_FINGERSTYLE,
         |eng: &mut GuitarEngine| {
-            eng.set_plain_parameter(GuitarParamId::FingerMix, 0.50);
-            eng.set_plain_parameter(GuitarParamId::PickPosition, 0.25);
-            eng.set_plain_parameter(GuitarParamId::PickHardness, 0.46);
-            eng.set_plain_parameter(GuitarParamId::PickNoise, 0.12);
-            eng.set_plain_parameter(GuitarParamId::SqueakLevel, 0.10);
-            eng.set_plain_parameter(GuitarParamId::SympatheticLevel, 0.52);
+            eng.set_plain_parameter(GuitarParamId::FingerMix, 0.68);
+            eng.set_plain_parameter(GuitarParamId::PickPosition, 0.28);
+            eng.set_plain_parameter(GuitarParamId::PickHardness, 0.42);
+            eng.set_plain_parameter(GuitarParamId::PickNoise, 0.08);
+            eng.set_plain_parameter(GuitarParamId::SqueakLevel, 0.06);
+            eng.set_plain_parameter(GuitarParamId::SympatheticLevel, 0.42);
+            eng.set_plain_parameter(GuitarParamId::BodyAirResonance, 0.70);
             eng.set_plain_parameter(GuitarParamId::BodyBrightness, 0.60);
             eng.set_plain_parameter(GuitarParamId::VibratoRate, 5.1);
-            eng.set_plain_parameter(GuitarParamId::VibratoDepth, 16.0);
-            eng.set_plain_parameter(GuitarParamId::StereoWidth, 0.56);
+            eng.set_plain_parameter(GuitarParamId::VibratoDepth, 15.0);
+            eng.set_plain_parameter(GuitarParamId::StereoWidth, 0.52);
         },
         total_sec,
     );

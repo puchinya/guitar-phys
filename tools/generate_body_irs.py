@@ -29,20 +29,21 @@ def band_target_gain(freq: float, kind: str) -> float:
         return 0.04 * (freq / 55.0) ** 3
 
     if kind == "steel_dreadnought":
-        # Balanced spruce/mahogany-rosewood dreadnought: tight A0, rich 200-1400 Hz wood bloom, golden bronze bell, silky top
-        a0_f, t1_f, b1_f = 98.0, 194.0, 252.0
-        a0_db, dip_db, t1_db = 3.2, -3.6, 4.6
-        mid_wood_db, shimmer_db, air_cut_hz = 2.2, 2.0, 5600.0
+        # Warm studio-miked spruce/mahogany-rosewood dreadnought: round A0 chest, open de-boxed low-mids,
+        # rich mahogany midrange, silky phosphor-bronze shimmer
+        a0_f, t1_f, b1_f = 98.0, 190.0, 248.0
+        a0_db, dip_db, t1_db = 6.2, -3.2, 5.4
+        box_dip_db, mid_wood_db, shimmer_db, air_cut_hz = -2.8, 2.4, 2.8, 6600.0
     elif kind == "steel_fingerstyle":
-        # Yamaha FSX5-inspired All-Solid A.R.E. Sitka Spruce + Solid Mahogany Concert Body:
-        # Forward golden mahogany midrange (400-1500 Hz), sweet spruce chime, velvety condenser mic top (zero 5.5kHz hiss!)
-        a0_f, t1_f, b1_f = 102.0, 204.0, 266.0
-        a0_db, dip_db, t1_db = 2.8, -3.0, 4.8
-        mid_wood_db, shimmer_db, air_cut_hz = 3.2, 1.8, 5400.0
+        # Intimate warm solo fingerstyle OM / Yamaha FSX5 concert body:
+        # Lush round A0+T(1,1) wood warmth, de-boxed 350 Hz, tender golden mahogany mids, silky singing bronze shimmer
+        a0_f, t1_f, b1_f = 102.0, 198.0, 258.0
+        a0_db, dip_db, t1_db = 5.8, -2.8, 5.6
+        box_dip_db, mid_wood_db, shimmer_db, air_cut_hz = -2.6, 3.0, 2.8, 6400.0
     else:  # steel_bright_pick
-        a0_f, t1_f, b1_f = 99.0, 196.0, 254.0
-        a0_db, dip_db, t1_db = 2.6, -3.8, 3.8
-        mid_wood_db, shimmer_db, air_cut_hz = 1.6, 3.0, 6800.0
+        a0_f, t1_f, b1_f = 99.0, 194.0, 252.0
+        a0_db, dip_db, t1_db = 4.8, -3.4, 4.6
+        box_dip_db, mid_wood_db, shimmer_db, air_cut_hz = -2.4, 1.8, 3.6, 7600.0
 
     # Log-frequency smooth bell contributions (in dB)
     def bell_db(f: float, fc: float, width_oct: float, gain_db: float) -> float:
@@ -50,25 +51,27 @@ def band_target_gain(freq: float, kind: str) -> float:
         return gain_db * math.exp(-0.5 * d * d)
 
     db = 0.0
-    # Sub rolloff below 85 Hz
-    if freq < 88.0:
-        db -= 24.0 * math.log2(88.0 / freq) ** 1.4
-    # Helmholtz A0 air cavity peak
-    db += bell_db(freq, a0_f, 0.20, a0_db)
+    # Gentle sub rolloff below 74 Hz so low E2 (82.4 Hz) & A0 (98 Hz) bloom warmly without rumble
+    if freq < 74.0:
+        db -= 22.0 * math.log2(74.0 / freq) ** 1.4
+    # Helmholtz A0 air cavity warmth (round wooden chest)
+    db += bell_db(freq, a0_f, 0.26, a0_db)
     # Physical anti-resonance dip between A0 and T(1,1)
     db += bell_db(freq, math.sqrt(a0_f * t1_f), 0.22, dip_db)
-    # Main top monopole T(1,1) + back coupling B1 wooden chest warmth
-    db += bell_db(freq, t1_f, 0.28, t1_db)
-    db += bell_db(freq, b1_f, 0.28, t1_db * 0.65)
-    # Golden all-solid mahogany/spruce midrange projection (420-1600 Hz — core of FSX5 resonance!)
-    db += bell_db(freq, 580.0, 0.58, mid_wood_db)
-    db += bell_db(freq, 1180.0, 0.55, mid_wood_db * 0.78)
-    # Singing phosphor-bronze bell clarity (2.0-3.8 kHz) without high-frequency hiss
-    db += bell_db(freq, 2650.0, 0.55, shimmer_db)
-    # Condenser microphone silky HF rolloff above air_cut_hz (eliminates hissy pick-noise amplification)
-    if freq > air_cut_hz * 0.60:
+    # Main top monopole T(1,1) + back coupling B1 wooden warmth
+    db += bell_db(freq, t1_f, 0.30, t1_db)
+    db += bell_db(freq, b1_f, 0.26, t1_db * 0.55)
+    # Natural de-boxing dip around 360 Hz (eliminates cardboard/honky synthetic midrange!)
+    db += bell_db(freq, 360.0, 0.38, box_dip_db)
+    # Golden all-solid mahogany/spruce midrange projection (680-1500 Hz)
+    db += bell_db(freq, 740.0, 0.55, mid_wood_db)
+    db += bell_db(freq, 1380.0, 0.52, mid_wood_db * 0.80)
+    # Silky phosphor-bronze bell shimmer (2.3-4.2 kHz) — alive and intimate, zero harshness
+    db += bell_db(freq, 2900.0, 0.58, shimmer_db)
+    # Condenser microphone silky HF rolloff above air_cut_hz
+    if freq > air_cut_hz * 0.65:
         ratio = freq / air_cut_hz
-        db -= 11.5 * math.log10(1.0 + ratio ** 3.6)
+        db -= 11.0 * math.log10(1.0 + ratio ** 3.6)
 
     return 10.0 ** (db / 20.0)
 
@@ -140,7 +143,7 @@ def synthesize_body_ir(kind: str, seed: int) -> tuple[list[float], list[float]]:
         # Left = lower-bout/soundhole condenser (warmer), Right = 12th-fret condenser (crisper, tight 0.04 ms ITD)
         mic_tilt = min(1.0, max(0.0, (math.log2(freq / 500.0)) / 4.2))
         w_l = (1.06 - 0.14 * mic_tilt) * rng.choice([-1.0, 1.0]) * rng.uniform(0.76, 1.12)
-        same_sign = 1.0 if rng.random() < (0.80 - 0.14 * mic_tilt) else -1.0
+        same_sign = 1.0 if rng.random() < (0.88 - 0.10 * mic_tilt) else -1.0
         w_r = (0.90 + 0.22 * mic_tilt) * (w_l / max(abs(w_l), 1e-6)) * same_sign * rng.uniform(0.76, 1.12)
 
         # Bending-wave flexural dispersion: higher frequencies travel faster across spruce top + micro path spread
@@ -158,8 +161,8 @@ def synthesize_body_ir(kind: str, seed: int) -> tuple[list[float], list[float]]:
         norm_mode = 2.0 * sigma
         arr_l = int(round(arr_ms * 0.001 * SR))
         arr_r = int(round((arr_ms + (0.05 if freq > 600.0 else 0.06)) * 0.001 * SR))
-        phi_l = 0.0 if idx < len(low_modes) else rng.uniform(-0.45, 0.45)
-        phi_r = 0.0 if idx < len(low_modes) else rng.uniform(-0.45, 0.45)
+        phi_l = 0.0 if idx < len(low_modes) else rng.uniform(-0.35, 0.35)
+        phi_r = phi_l + (0.0 if idx < len(low_modes) else rng.uniform(-0.14, 0.14))
         scale_l = amp * norm_mode * wl
         scale_r = amp * norm_mode * wr
 

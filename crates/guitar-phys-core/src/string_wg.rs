@@ -626,7 +626,7 @@ impl PhysicalString {
                 * clamp(eff_hardness * vel_bright, 0.0, 1.0);
         let fret_warmth = 1.0 - clamp((new_fret as f32) * 0.008, 0.0, 0.12);
         let lpf_hz = (pick_lpf * (1.0 - finger_amt)
-            + (exc_prof.finger_lpf_hz * (0.56 + 0.86 * vel_bright)) * finger_amt)
+            + (exc_prof.finger_lpf_hz * (0.74 + 0.94 * vel_bright)) * finger_amt)
             * fret_warmth;
 
         // Polarization split: Down leans vertical (stronger attack), Up leans slightly more horizontal
@@ -971,10 +971,10 @@ impl PhysicalString {
         self.hf_smooth_x += (hf_x - self.hf_smooth_x) * hf_slew;
 
         // 2-stage cascaded frequency-selective passive loop LPF (-12 dB/oct per round-trip):
-        // Calibrated (0.46 / 0.42) so 2nd-10th phosphor-bronze harmonics (400-2800 Hz) sing with FSX5
-        // projection while harsh >4.5 kHz overtones still melt cleanly into warm wood!
-        let hf_stage_y = clamp(self.hf_smooth_y * 0.46, 0.010, 0.52);
-        let hf_stage_x = clamp(self.hf_smooth_x * 0.42, 0.008, 0.52);
+        // Calibrated (0.35 / 0.30) so warm phosphor-bronze overtones (1.2-4.2 kHz) bloom naturally
+        // like a real studio-miked acoustic guitar while >6 kHz still melts smoothly into warm wood!
+        let hf_stage_y = clamp(self.hf_smooth_y * 0.35, 0.008, 0.48);
+        let hf_stage_x = clamp(self.hf_smooth_x * 0.30, 0.006, 0.48);
 
         // 3-stage cascaded dispersion allpass coefficient c in [-0.22, 0.0] for authentic steel-string inharmonicity
         let disp_c = -clamp(
@@ -1205,8 +1205,8 @@ impl PhysicalString {
             self.quiet_samples = 0;
         }
 
-        // Bridge force: balanced vertical punch (72%) + singing horizontal sustain bloom (28%)
-        let raw_bridge = (next_y * 0.72 + next_x * 0.28) * str_prof.bridge_admittance;
+        // Bridge force: balanced vertical warmth (66%) + singing horizontal wood sustain bloom (34%)
+        let raw_bridge = (next_y * 0.66 + next_x * 0.34) * str_prof.bridge_admittance;
         self.prev_bridge_out = raw_bridge;
         let fade_tail = self.xfade_tail;
         self.xfade_tail *= 0.980;

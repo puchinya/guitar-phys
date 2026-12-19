@@ -454,7 +454,7 @@ impl BodyConvolver {
         self.shelf_gain = (clamp(body_brightness, 0.0, 1.0) - 0.60) * 0.72;
 
         // 3-stage input diffuser + modulated 4-channel Hadamard FDN warm wooden studio room
-        // (slow quadrature LFO modulation eliminates static metallic comb spikes; RT60 = 0.40s, warm 1.45 kHz damping)
+        // (slow quadrature LFO modulation eliminates static metallic comb spikes; RT60 = 0.36s, silky 1.3 kHz damping)
         self.diff1_len = ((0.00311 * self.sample_rate) as usize).clamp(16, DIFF1_LEN - 2);
         self.diff2_len = ((0.00537 * self.sample_rate) as usize).clamp(24, DIFF2_LEN - 2);
         self.diff3_len = ((0.00789 * self.sample_rate) as usize).clamp(32, DIFF3_LEN - 2);
@@ -469,12 +469,12 @@ impl BodyConvolver {
             if self.fdn_idx[k] >= d {
                 self.fdn_idx[k] = 0;
             }
-            self.fdn_gain[k] = clamp(exp_f32(-6.907755 * (d as f32) / (0.40 * self.sample_rate)), 0.15, 0.84);
+            self.fdn_gain[k] = clamp(exp_f32(-6.907755 * (d as f32) / (0.36 * self.sample_rate)), 0.15, 0.82);
             self.fdn_mod_inc[k] = TWO_PI * mod_rates_hz[k] / self.sample_rate;
         }
-        self.fdn_lp_a = one_pole_coeff(1450.0, self.sample_rate);
-        self.fdn_in_lp_a = one_pole_coeff(1750.0, self.sample_rate);
-        self.fdn_hp_a = one_pole_coeff(140.0, self.sample_rate);
+        self.fdn_lp_a = one_pole_coeff(1300.0, self.sample_rate);
+        self.fdn_in_lp_a = one_pole_coeff(1550.0, self.sample_rate);
+        self.fdn_hp_a = one_pole_coeff(130.0, self.sample_rate);
     }
 
     #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
@@ -733,7 +733,9 @@ impl BodyConvolver {
         let in_r = d3r_rd + 0.48 * d3r_v;
         self.diff3_idx = if d3i + 1 >= self.diff3_len { 0 } else { d3i + 1 };
 
-        // Modulated 4-channel Hadamard FDN read (slow +/-4.5 sample LFO smears static metallic comb modes)
+        // Modulated 4-channel Hadamard FDN read:
+        // Note: `fdn_buf[k][w_idx]` holds the sample written `len` samples ago; `w_idx + m` (mod len)
+        // holds the sample written `len - m` samples ago (`18..43 ms` delay — NEVER `1..9` samples!).
         let mut y = [0.0f32; 4];
         for k in 0..4 {
             let len = self.fdn_len[k];
@@ -742,11 +744,11 @@ impl BodyConvolver {
             if self.fdn_mod_phase[k] >= TWO_PI {
                 self.fdn_mod_phase[k] -= TWO_PI;
             }
-            let mod_off = 5.0 + 4.2 * sin_f32(self.fdn_mod_phase[k]); // in [0.8, 9.2] samples
+            let mod_off = 5.0 + 4.0 * sin_f32(self.fdn_mod_phase[k]); // in [1.0, 9.0] -> delay = len - mod_off
             let m_int = mod_off as usize;
             let m_frac = mod_off - (m_int as f32);
-            let r0 = (w_idx + len - m_int) % len;
-            let r1 = if r0 == 0 { len - 1 } else { r0 - 1 };
+            let r0 = (w_idx + m_int) % len;
+            let r1 = if r0 + 1 >= len { 0 } else { r0 + 1 };
             let raw = self.fdn_buf[k][r0] * (1.0 - m_frac) + self.fdn_buf[k][r1] * m_frac;
             self.fdn_lp[k] = sanitize((1.0 - self.fdn_lp_a) * raw + self.fdn_lp_a * self.fdn_lp[k]);
             y[k] = self.fdn_lp[k] * self.fdn_gain[k];
@@ -769,7 +771,7 @@ impl BodyConvolver {
         }
         let room_l = 0.5 * (y[0] - y[1] + y[2] - y[3]);
         let room_r = 0.5 * (y[0] + y[1] - y[2] - y[3]);
-        let room_wet = 0.11 * self.body_mix * (0.45 + 0.55 * self.stereo_width);
+        let room_wet = 0.085 * self.body_mix * (0.45 + 0.55 * self.stereo_width);
         out_l += room_l * room_wet;
         out_r += room_r * room_wet;
 
@@ -856,6 +858,53 @@ mod tests {
             max_err < 1e-3,
             "partitioned FFT convolver signal mismatch: max_err={}",
             max_err
+        );
+    }
+
+    #[test]
+    fn test_fdn_room_has_no_short_feedback_comb_buzz() {
+        let mut conv = BodyConvolver::new();
+        let bridge = BridgeProfile {
+            sympathetic_return: 0.004,
+            direct_feed_gain: 0.36,
+            body_drive_gain: 0.90,
+            residual_lpf_hz: 6800.0,
+            residual_gain: 0.42,
+        };
+        conv.configure(
+            48_000.0,
+            1,
+            &BODY_IR_STEEL_DREADNOUGHT,
+            &bridge,
+            0.58,
+            0.84,
+            0.64,
+            0.55,
+            0.60,
+            0.50,
+        );
+        // Feed a 1-sample impulse and verify tail beyond 90 ms decays smoothly with ZERO HF buzz
+        let mut tail_d2_sq = 0.0f32;
+        let mut tail_sq = 0.0f32;
+        let mut prev1 = 0.0f32;
+        let mut prev2 = 0.0f32;
+        for n in 0..24_000 {
+            let (yl, yr) = conv.process_sample(if n == 0 { 1.0 } else { 0.0 }, 0.0);
+            let m = 0.5 * (yl + yr);
+            if n >= 4800 && n < 19_200 {
+                let d2 = m - 2.0 * prev1 + prev2;
+                tail_d2_sq += d2 * d2;
+                tail_sq += m * m;
+            }
+            prev2 = prev1;
+            prev1 = m;
+        }
+        // Warm wooden room tail (>100ms) must have very low HF ratio (sqrt(d2^2/sig^2) < 0.08)
+        let hf_ratio = (tail_d2_sq / (tail_sq + 1e-12)).sqrt();
+        assert!(
+            hf_ratio < 0.08,
+            "FDN room tail has excessive HF buzz/comb energy: hf_ratio={}",
+            hf_ratio
         );
     }
 }
