@@ -624,6 +624,197 @@ fn render_05_techniques_showcase(out_dir: &Path) {
     save_and_report(out_dir, "05_techniques_showcase.wav", &l, &r);
 }
 
+fn render_07_classic_16beat_strum(out_dir: &Path, strum_params: StrumParams) {
+    let mut tl = Timeline::new();
+    let mut strum_rng = Rng::new(0x0716_BE47_0960);
+    let bpm = 96.0f32;
+    let sixteenth = 15.0 / bpm;
+
+    // Warm open & barre voicings [s6, s5, s4, s3, s2, s1]
+    let g_maj  = [Some(3), Some(2), Some(0), Some(0), Some(3), Some(3)];
+    let d_fshp = [Some(2), Some(0), Some(0), Some(2), Some(3), Some(2)];
+    let em7    = [Some(0), Some(2), Some(2), Some(0), Some(3), Some(3)];
+    let bm7    = [None,    Some(2), Some(4), Some(2), Some(3), Some(2)];
+    let cadd9  = [None,    Some(3), Some(2), Some(0), Some(3), Some(3)];
+    let g_b    = [None,    Some(2), Some(0), Some(0), Some(3), Some(3)];
+    let am7    = [None,    Some(0), Some(2), Some(0), Some(1), Some(0)];
+    let dsus4  = [None,    None,    Some(0), Some(2), Some(3), Some(3)];
+    let d_maj  = [None,    None,    Some(0), Some(2), Some(3), Some(2)];
+
+    // Classic J-Pop / Folk 16-beat strum (strict alternating right-hand 16th pendulum: even=D, odd=U):
+    // Grid: 1 e & a | 2 e & a | 3 e & a | 4 e & a
+    // Hits: D - - - | D - D U | - U D U | D - D U
+    //       0         4   6 7     9 10 11 12  14 15
+    let pattern: [(usize, bool, f32, f32, Articulation); 10] = [
+        (0,  true,  0.90, 1.00, Articulation::Accent),
+        (4,  true,  0.80, 0.50, Articulation::Normal),
+        (6,  true,  0.74, 0.25, Articulation::Normal),
+        (7,  false, 0.72, 0.50, Articulation::Normal), // ties across beat 3!
+        (9,  false, 0.76, 0.25, Articulation::Accent), // signature 16-beat 3e syncopated upstroke
+        (10, true,  0.72, 0.25, Articulation::Normal),
+        (11, false, 0.66, 0.25, Articulation::Normal),
+        (12, true,  0.84, 0.50, Articulation::Accent), // warm beat-4 backbeat anchor
+        (14, true,  0.74, 0.25, Articulation::Normal),
+        (15, false, 0.68, 0.25, Articulation::Normal),
+    ];
+
+    let bars: [([Option<i32>; 6], Option<[Option<i32>; 6]>); 8] = [
+        (g_maj,  None),
+        (d_fshp, None),
+        (em7,    None),
+        (bm7,    None),
+        (cadd9,  None),
+        (g_b,    None),
+        (am7,    None),
+        (dsus4,  Some(d_maj)), // split bar on bar 8: beats 1-2 Dsus4 -> beats 3-4 D
+    ];
+
+    let mut t = 0.25f32;
+    for (bar_idx, &(ch1, ch2)) in bars.iter().enumerate() {
+        let dyn_scale = if bar_idx < 4 { 0.94 } else { 1.02 };
+        for &(step, down, vel, dur_beats, art) in &pattern {
+            let voicing = if step >= 8 { ch2.unwrap_or(ch1) } else { ch1 };
+            let stroke = StrumStroke {
+                voicing,
+                down,
+                velocity: (vel * dyn_scale).clamp(0.40, 0.98),
+                bpm,
+                duration_beats: dur_beats,
+                articulation: art,
+                is_arp: false,
+                is_fermata: false,
+                soft_thumb: false,
+            };
+            tl.strum_human(t + (step as f32) * sixteenth, &strum_params, &stroke, &mut strum_rng);
+        }
+        t += sixteenth * 16.0;
+    }
+
+    // Lush final ringing G chord gently arpeggiated across all 6 strings
+    let final_stroke = StrumStroke {
+        voicing: g_maj,
+        down: true,
+        velocity: 0.84,
+        bpm,
+        duration_beats: 4.0,
+        articulation: Articulation::LetRing,
+        is_arp: true,
+        is_fermata: true,
+        soft_thumb: false,
+    };
+    tl.strum_human(t, &strum_params, &final_stroke, &mut strum_rng);
+
+    let (l, r) = tl.render(
+        &PROFILE_STEEL_DREADNOUGHT,
+        |eng| {
+            eng.set_plain_parameter(GuitarParamId::PickPosition, 0.24);
+            eng.set_plain_parameter(GuitarParamId::PickHardness, 0.48);
+            eng.set_plain_parameter(GuitarParamId::PickNoise, 0.14);
+            eng.set_plain_parameter(GuitarParamId::SqueakLevel, 0.08);
+            eng.set_plain_parameter(GuitarParamId::SympatheticLevel, 0.42);
+            eng.set_plain_parameter(GuitarParamId::BodyAirResonance, 0.72);
+            eng.set_plain_parameter(GuitarParamId::BodyBrightness, 0.58);
+            eng.set_plain_parameter(GuitarParamId::StereoWidth, 0.56);
+        },
+        t + 3.6,
+    );
+    save_and_report(out_dir, "07_classic_16beat_strum.wav", &l, &r);
+}
+
+fn render_08_classic_8beat_syncopation(out_dir: &Path, strum_params: StrumParams) {
+    let mut tl = Timeline::new();
+    let mut strum_rng = Rng::new(0x0808_57C0_1160);
+    let bpm = 116.0f32;
+    let eighth = 30.0 / bpm;
+
+    // Classic acoustic guitar chord progression: C -> G -> Am -> Em -> F -> C -> Dm7 -> G -> C
+    let c_maj = [None,    Some(3), Some(2), Some(0), Some(1), Some(0)];
+    let g_maj = [Some(3), Some(2), Some(0), Some(0), Some(0), Some(3)];
+    let a_min = [None,    Some(0), Some(2), Some(2), Some(1), Some(0)];
+    let e_min = [Some(0), Some(2), Some(2), Some(0), Some(0), Some(0)];
+    let f_maj = [Some(1), Some(3), Some(3), Some(2), Some(1), Some(1)];
+    let d_m7  = [None,    None,    Some(0), Some(2), Some(1), Some(1)];
+
+    // Iconic 8-beat syncopation ("ジャン・ジャ・ジャカ・ウ・ジャカ"):
+    // Grid: 1 & | 2 & | 3 & | 4 &
+    // Hits: D - | D U | - U | D U   (beat 2& upstroke accented & tied over beat 3!)
+    //       0     2 3     5   6 7
+    let pattern_a: [(usize, bool, f32, f32, Articulation); 6] = [
+        (0, true,  0.88, 1.0, Articulation::Accent),
+        (2, true,  0.76, 0.5, Articulation::Normal),
+        (3, false, 0.84, 1.0, Articulation::Accent), // iconic 2& syncopated upstroke tied across beat 3!
+        (5, false, 0.70, 0.5, Articulation::Normal),
+        (6, true,  0.80, 0.5, Articulation::Normal),
+        (7, false, 0.68, 0.5, Articulation::Normal),
+    ];
+    // Chorus lift variation (bars 5-8): adds light upbeat 1& on drive bars for extra forward momentum
+    let pattern_b: [(usize, bool, f32, f32, Articulation); 7] = [
+        (0, true,  0.92, 0.5, Articulation::Accent),
+        (1, false, 0.64, 0.5, Articulation::Normal),
+        (2, true,  0.80, 0.5, Articulation::Normal),
+        (3, false, 0.88, 1.0, Articulation::Accent), // accented 2& syncopation tied across beat 3!
+        (5, false, 0.74, 0.5, Articulation::Normal),
+        (6, true,  0.84, 0.5, Articulation::Normal),
+        (7, false, 0.72, 0.5, Articulation::Normal),
+    ];
+
+    let prog = [c_maj, g_maj, a_min, e_min, f_maj, c_maj, d_m7, g_maj];
+    let mut t = 0.25f32;
+
+    for (bar_idx, &chord) in prog.iter().enumerate() {
+        let hits: &[(usize, bool, f32, f32, Articulation)] = if bar_idx < 4 {
+            &pattern_a
+        } else {
+            &pattern_b
+        };
+        for &(step, down, vel, dur_beats, art) in hits {
+            let stroke = StrumStroke {
+                voicing: chord,
+                down,
+                velocity: vel,
+                bpm,
+                duration_beats: dur_beats,
+                articulation: art,
+                is_arp: false,
+                is_fermata: false,
+                soft_thumb: false,
+            };
+            tl.strum_human(t + (step as f32) * eighth, &strum_params, &stroke, &mut strum_rng);
+        }
+        t += eighth * 8.0;
+    }
+
+    // Warm final ringing C major roll
+    let final_stroke = StrumStroke {
+        voicing: c_maj,
+        down: true,
+        velocity: 0.86,
+        bpm,
+        duration_beats: 4.0,
+        articulation: Articulation::LetRing,
+        is_arp: true,
+        is_fermata: true,
+        soft_thumb: false,
+    };
+    tl.strum_human(t, &strum_params, &final_stroke, &mut strum_rng);
+
+    let (l, r) = tl.render(
+        &PROFILE_STEEL_DREADNOUGHT,
+        |eng| {
+            eng.set_plain_parameter(GuitarParamId::PickPosition, 0.23);
+            eng.set_plain_parameter(GuitarParamId::PickHardness, 0.50);
+            eng.set_plain_parameter(GuitarParamId::PickNoise, 0.15);
+            eng.set_plain_parameter(GuitarParamId::SqueakLevel, 0.08);
+            eng.set_plain_parameter(GuitarParamId::SympatheticLevel, 0.42);
+            eng.set_plain_parameter(GuitarParamId::BodyAirResonance, 0.72);
+            eng.set_plain_parameter(GuitarParamId::BodyBrightness, 0.58);
+            eng.set_plain_parameter(GuitarParamId::StereoWidth, 0.56);
+        },
+        t + 3.6,
+    );
+    save_and_report(out_dir, "08_classic_8beat_syncopation.wav", &l, &r);
+}
+
 fn parse_strum_cli_args(args: &[String]) -> (Option<String>, StrumParams) {
     let mut song_only: Option<String> = None;
     let mut sp = StrumParams::default();
@@ -711,6 +902,8 @@ fn main() {
     render_03_fingerstyle_arpeggio(out_dir);
     render_04_palm_mute_and_cutting(out_dir);
     render_05_techniques_showcase(out_dir);
+    render_07_classic_16beat_strum(out_dir, strum_params);
+    render_08_classic_8beat_syncopation(out_dir, strum_params);
 
     let default_song = Path::new("../vscode-guitar-dsl/samples/sample_gozen0jino_page.guitardsl");
     if default_song.exists() {
