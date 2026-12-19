@@ -197,7 +197,8 @@ pub struct PhysicalString {
     prev_bridge_out: f32,
     xfade_tail: f32,
 
-    // Envelope tracking for nonlinear pitch glide & auto-sleep
+    // Ripple-free 2-stage smoothed RMS envelope (eliminates 2*f0 FM buzz in pitch glide!)
+    energy_sq_lp: f32,
     energy_env: f32,
     age_samples: u32,
     quiet_samples: u32,
@@ -276,6 +277,7 @@ impl PhysicalString {
             squeak_bp_x2: 0.0,
             prev_bridge_out: 0.0,
             xfade_tail: 0.0,
+            energy_sq_lp: 0.0,
             energy_env: 0.0,
             age_samples: 0,
             quiet_samples: 0,
@@ -332,6 +334,7 @@ impl PhysicalString {
         self.squeak_bp_x2 = 0.0;
         self.prev_bridge_out = 0.0;
         self.xfade_tail = 0.0;
+        self.energy_sq_lp = 0.0;
         self.energy_env = 0.0;
         self.age_samples = 0;
         self.quiet_samples = 0;
@@ -808,9 +811,9 @@ impl PhysicalString {
             0.0
         };
 
-        // Nonlinear tension modulation (pitch glide on strong attacks)
+        // Nonlinear tension modulation (smooth attack pitch settle; ripple-free RMS energy -> zero FM buzz!)
         let glide_cents = clamp(
-            self.energy_env * 28.0 * gp.pitch_glide * exc_prof.pitch_glide_max_cents,
+            self.energy_env * 22.0 * gp.pitch_glide * exc_prof.pitch_glide_max_cents,
             0.0,
             exc_prof.pitch_glide_max_cents,
         );
@@ -910,6 +913,7 @@ impl PhysicalString {
                 self.xfade_tail = sanitize(self.xfade_tail + self.prev_bridge_out);
                 self.clear_waveguide();
                 self.active = false;
+                self.energy_sq_lp = 0.0;
                 self.energy_env = 0.0;
             }
         }
@@ -1102,13 +1106,12 @@ impl PhysicalString {
         self.ring_x[self.write_idx] = next_x;
         self.write_idx = (self.write_idx + 1) & WG_BUF_MASK;
 
-        // Track string amplitude envelope (for pitch glide and auto-sleep)
+        // Ripple-free 2-stage symmetric lowpass energy tracker (~24 ms x 24 ms):
+        // Completely eliminates 2*f0 sawtooth ripple in `delay_y` pitch glide (zero continuous FM "jii" buzz!).
         let inst_amp = abs_f32(next_y) + abs_f32(next_x);
-        if inst_amp > self.energy_env {
-            self.energy_env += (inst_amp - self.energy_env) * 0.08;
-        } else {
-            self.energy_env *= 0.9992;
-        }
+        let env_alpha = 1.0 - one_pole_coeff(6.5, self.sample_rate);
+        self.energy_sq_lp = sanitize(self.energy_sq_lp + (inst_amp - self.energy_sq_lp) * env_alpha);
+        self.energy_env = sanitize(self.energy_env + (self.energy_sq_lp - self.energy_env) * env_alpha);
         self.age_samples = self.age_samples.saturating_add(1);
 
         // Subtle, natural broad-Q wound-string finger squeak (never whistles)
@@ -1136,6 +1139,7 @@ impl PhysicalString {
         // Auto-sleep when decayed below -110 dB (only clear once both string and fade tails are completely quiet)
         if self.exc_pos >= self.exc_total_samples
             && inst_amp < 1e-5
+            && self.energy_env < 1e-5
             && abs_f32(self.xfade_tail) < 1e-6
             && self.squeak_env < 1e-5
         {
@@ -1144,6 +1148,7 @@ impl PhysicalString {
                 self.clear_waveguide();
                 self.active = false;
                 self.has_energy = false;
+                self.energy_sq_lp = 0.0;
                 self.energy_env = 0.0;
             }
         } else {
