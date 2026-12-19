@@ -551,22 +551,27 @@ impl PhysicalString {
                     self.comb_flush_samples = 0;
                 }
                 Articulation::Slide | Articulation::Gliss => {
-                    // Continuous pitch glide; trigger subtle squeak on wound strings
-                    self.exc_total_samples = (self.sample_rate * 0.0010).max(4.0) as u32;
+                    // Continuous pitch glide; gently attenuate old-pitch standing wave on multi-fret slides
+                    // to prevent fundamental phase-cancellation hollowness, and keep slide friction subtle.
+                    if pitch_jump > 1.25 {
+                        self.xfade_tail = sanitize(self.xfade_tail + self.prev_bridge_out * 0.45);
+                        self.damp_waveguide_uniform(0.62);
+                    }
+                    self.exc_total_samples = (self.sample_rate * 0.0014).max(6.0) as u32;
                     self.exc_pos = 0;
-                    self.exc_amp_y = amp * 0.16;
-                    self.exc_amp_x = amp * 0.14;
-                    self.exc_pick_pos = 0.30;
-                    self.exc_lpf_a = one_pole_coeff(1800.0, self.sample_rate);
-                    self.exc_noise_gain = 0.04 * vel;
-                    self.exc_noise_samples = (self.sample_rate * 0.004) as u32;
+                    self.exc_amp_y = amp * 0.24;
+                    self.exc_amp_x = amp * 0.20;
+                    self.exc_pick_pos = 0.28;
+                    self.exc_lpf_a = one_pole_coeff(2000.0, self.sample_rate);
+                    self.exc_noise_gain = 0.012 * vel;
+                    self.exc_noise_samples = (self.sample_rate * 0.0028) as u32;
                     self.exc_noise_total = self.exc_noise_samples.max(1);
                     self.exc_nail_gain = 0.0;
                     self.exc_nail_samples = 0;
                     self.comb_flush_samples = 0;
                     let fret_dist = (new_fret - prev_fret).abs().max(1) as f32;
                     self.squeak_env = clamp(
-                        self.squeak_env + str_prof.wound_factor * (0.28 + 0.08 * fret_dist) * vel,
+                        self.squeak_env + str_prof.wound_factor * (0.20 + 0.06 * fret_dist) * vel,
                         0.0,
                         1.0,
                     );
@@ -891,7 +896,10 @@ impl PhysicalString {
             112.0,
         );
         let f0_y = midi_to_hz(total_pitch);
-        let f0_x = f0_y * exp2_f32(str_prof.pol_detune_cents / 1200.0);
+        // Pitch-scaled gentle polarization detuning so high fretted notes keep lush acoustic warmth
+        // without fast H2/H3 phase-cancellation beating during short quarter-note holds.
+        let detune_scale = clamp(240.0 / f0_y.max(120.0), 0.38, 1.0);
+        let f0_x = f0_y * exp2_f32((str_prof.pol_detune_cents * detune_scale) / 1200.0);
 
         // Compute frequency-dependent damping & dispersion coefficients
         let pm_eff = clamp(
@@ -997,12 +1005,12 @@ impl PhysicalString {
         self.hf_smooth_x += (hf_x - self.hf_smooth_x) * hf_slew;
 
         // 2-stage cascaded frequency-selective passive loop LPF (-12 dB/oct per round-trip):
-        // Gauge-calibrated: plain steel strings (1-2) hold crisp 3-6 kHz bronze/steel bell clarity (0.25/0.21),
-        // while wound strings (3-6) stay warm and woody (0.34/0.29) with zero harshness!
-        let hf_y_mul = 0.25 + 0.09 * str_prof.wound_factor;
-        let hf_x_mul = 0.21 + 0.08 * str_prof.wound_factor;
+        // Gauge-calibrated: plain steel strings (1-2) hold crisp 3-6 kHz bronze/steel bell clarity (0.27/0.26),
+        // while wound strings (3-6) stay warm and woody (0.35/0.33) with matched y/x overtone decay!
+        let hf_y_mul = 0.27 + 0.08 * str_prof.wound_factor;
+        let hf_x_mul = 0.26 + 0.07 * str_prof.wound_factor;
         let hf_stage_y = clamp(self.hf_smooth_y * hf_y_mul, 0.006, 0.46);
-        let hf_stage_x = clamp(self.hf_smooth_x * hf_x_mul, 0.005, 0.46);
+        let hf_stage_x = clamp(self.hf_smooth_x * hf_x_mul, 0.006, 0.46);
 
         // 3-stage cascaded dispersion allpass coefficient c in [-0.22, 0.0] for authentic steel-string inharmonicity
         let disp_c = -clamp(
@@ -1045,8 +1053,11 @@ impl PhysicalString {
             filt_x = self.disp_y1_x[st];
         }
 
-        // Energy-conserving polarization coupling (living 3D acoustic steel-string sustain shimmer!)
-        let theta = str_prof.pol_coupling * (0.35 + 1.85 * gp.polarization_coupling);
+        // Pitch-normalized energy-conserving polarization coupling:
+        // Keeps physical coupling rate (rad/s) constant across all frets so high fretted notes (C5-A5)
+        // never spin into a 250 ms null-and-swell tremolo, while preserving living 3D sustain shimmer!
+        let pol_rate_rad_s = (str_prof.pol_coupling * 72.0) * (0.30 + 1.15 * gp.polarization_coupling);
+        let theta = clamp(pol_rate_rad_s / f0_y.max(60.0), 0.0, 0.008);
         let c_rot = 1.0 - 0.5 * theta * theta;
         let s_rot = theta;
         let rot_y = c_rot * filt_y + s_rot * filt_x;
@@ -1236,10 +1247,11 @@ impl PhysicalString {
             self.quiet_samples = 0;
         }
 
-        // Bridge force: balanced vertical punch (68%) + singing horizontal wood bloom (32%)
+        // Bridge force: soundboard-normal vertical punch (76%) + parallel wood sustain bloom (24%)
+        // (physically accurate top-plate admittance ratio; prevents destructive y/x phase cancellation!)
         // + subtle C-infinity spruce bridge-plate 2nd-harmonic warmth on strong attacks (DC-blocked by BodyConvolver)
-        let lin_bridge = (next_y * 0.68 + next_x * 0.32) * str_prof.bridge_admittance;
-        let raw_bridge = lin_bridge + 0.032 * lin_bridge * lin_bridge;
+        let lin_bridge = (next_y * 0.76 + next_x * 0.24) * str_prof.bridge_admittance;
+        let raw_bridge = lin_bridge + 0.024 * lin_bridge * lin_bridge;
         self.prev_bridge_out = raw_bridge;
         let fade_tail = self.xfade_tail;
         self.xfade_tail *= 0.980;

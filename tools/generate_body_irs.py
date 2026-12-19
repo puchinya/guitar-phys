@@ -65,9 +65,9 @@ def band_target_gain(freq: float, kind: str) -> float:
     db += bell_db(freq, b1_f, 0.24, t1_db * 0.58)
     # Natural de-boxing dip around 345 Hz (removes cardboard/synth honk, opens up stereo clarity!)
     db += bell_db(freq, 345.0, 0.34, box_dip_db)
-    # Singing solid mahogany/spruce midrange formants (680-1600 Hz)
-    db += bell_db(freq, 760.0, 0.50, mid_wood_db)
-    db += bell_db(freq, 1450.0, 0.48, mid_wood_db * 0.85)
+    # Singing solid mahogany/spruce midrange formants (680-1500 Hz; balanced so H1 stays richer than H2/H3!)
+    db += bell_db(freq, 720.0, 0.48, mid_wood_db)
+    db += bell_db(freq, 1480.0, 0.44, mid_wood_db * 0.55)
     # Alive phosphor-bronze steel-string bell & fingernail presence (2.4-4.2 kHz — warm & crisp, never brittle!)
     db += bell_db(freq, 2950.0, 0.56, shimmer_db)
     # Large-diaphragm condenser silky HF rolloff above air_cut_hz
@@ -138,8 +138,8 @@ def synthesize_body_ir(kind: str, seed: int) -> tuple[list[float], list[float]]:
         # Mode overlap factor: bandwidth = freq / Q; scale so incoherent sum of overlapping modes tracks env_g!
         bw_hz = freq / q
         overlap = max(1.0, bw_hz / step_hz)
-        # Authentic acoustic plate uneven formant variance (real spruce bracing creates +/-5 dB organic peaks/valleys!)
-        amp = env_g / math.sqrt(overlap) * rng.uniform(0.38, 1.72) * 0.94
+        # Authentic acoustic plate uneven formant variance (organic spruce bracing texture without wild +7 dB lumps!)
+        amp = env_g / math.sqrt(overlap) * rng.uniform(0.54, 1.48) * 0.95
 
         # Spatial dual-mic coupling (phase-coherent in HF so Side never exceeds Mid -> zero phasey headphone buzz!):
         # Left = lower-bout/soundhole condenser (warmer), Right = 12th-fret condenser (crisper, tight 0.04 ms ITD)
@@ -251,8 +251,9 @@ def synthesize_body_ir(kind: str, seed: int) -> tuple[list[float], list[float]]:
         hi = min(half_n, int(fc * 2.15 * IR_LEN / SR))
         num = 0.0
         den = 0.0
+        sigma_oct = 0.65 if fc < 700.0 else 0.42
         for m in range(lo, hi + 1):
-            d = math.log2(freqs[m] / fc) / 0.72
+            d = math.log2(freqs[m] / fc) / sigma_oct
             w = math.exp(-0.5 * d * d)
             num += w * raw_mag[m] * raw_mag[m]
             den += w

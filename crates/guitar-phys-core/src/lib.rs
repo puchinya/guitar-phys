@@ -1199,4 +1199,78 @@ mod tests {
             tail_rms
         );
     }
+
+    #[test]
+    fn test_high_fret_melody_sustain_has_no_harmonic_swell_explosion() {
+        // Regression test for polarization coupling spinning too fast on high fretted notes (D5/E5),
+        // which previously caused a deep -30 dB phase null at ~250 ms followed by a +10..+22 dB
+        // metallic H2/H3 swell right at the end of held melody phrases!
+        let mut eng = GuitarEngine::new(&PROFILE_STEEL_FINGERSTYLE);
+        eng.prepare(48_000.0, 128);
+        eng.reset(777);
+        eng.set_plain_parameter(GuitarParamId::FingerMix, 0.45);
+        eng.set_plain_parameter(GuitarParamId::PolarizationCoupling, 0.45);
+        eng.set_plain_parameter(GuitarParamId::VibratoRate, 5.1);
+        eng.set_plain_parameter(GuitarParamId::VibratoDepth, 15.0);
+
+        // Pluck E5 (MIDI 76, string 1 fret 12) and hold for 520 ms with vibrato starting at 130 ms
+        eng.handle_event(GuitarEvent::NoteOn {
+            event_id: 10,
+            pitch_semitones: 76.0,
+            velocity: 0.88,
+            articulation: Articulation::Normal,
+            string: Some(1),
+            fret: Some(12),
+            pick_direction: PickDirection::Down,
+            harmonic_node: 0,
+        });
+        let total = 25_000usize; // ~520 ms
+        let mut l = vec![0.0f32; total];
+        let mut r = vec![0.0f32; total];
+        eng.process_block(&mut l[0..6240], &mut r[0..6240]);
+        eng.handle_event(GuitarEvent::Vibrato {
+            event_id: 10,
+            depth_norm: 0.42,
+        });
+        eng.process_block(&mut l[6240..19_200], &mut r[6240..19_200]);
+        eng.handle_event(GuitarEvent::Vibrato {
+            event_id: 10,
+            depth_norm: 0.0,
+        });
+        eng.process_block(&mut l[19_200..total], &mut r[19_200..total]);
+
+        // Measure 25 ms RMS windows from 75 ms to 500 ms and ensure smooth natural decay (no > +1.5 dB swells!)
+        let win = 1200usize; // 25 ms
+        let mut prev_db = 0.0f32;
+        let mut min_db_so_far = 0.0f32;
+        for step_idx in 3..20 {
+            let start = step_idx * win;
+            let mut sq = 0.0f32;
+            for i in start..(start + win) {
+                let m = 0.5 * (l[i] + r[i]);
+                sq += m * m;
+            }
+            let rms = (sq / win as f32).sqrt().max(1e-9);
+            let db = 20.0 * rms.log10();
+            if step_idx == 3 {
+                prev_db = db;
+                min_db_so_far = db;
+            } else {
+                let rise_from_min = db - min_db_so_far;
+                assert!(
+                    rise_from_min < 1.5,
+                    "Detected abnormal sustain swell on high fretted E5 at {} ms: min_db={:.2}, cur_db={:.2} (+{:.2} dB, prev={:.2})",
+                    step_idx * 25,
+                    min_db_so_far,
+                    db,
+                    rise_from_min,
+                    prev_db
+                );
+                if db < min_db_so_far {
+                    min_db_so_far = db;
+                }
+                prev_db = db;
+            }
+        }
+    }
 }
