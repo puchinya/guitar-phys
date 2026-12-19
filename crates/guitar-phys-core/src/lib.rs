@@ -265,11 +265,12 @@ pub struct GuitarEngine {
     cc_damper_prev: f32,
     cc_pick_pos_override: Option<f32>,
 
-    // Per-sample smoothed gain, true-RMS optical leveler state, & shared bridge bus
+    // Per-sample smoothed gain, true-RMS optical leveler state, & cross-string wooden bridge bus
     gain_smooth: f32,
     rms_sq_env: f32,
     comp_gain_smooth: f32,
     last_bridge_bus: f32,
+    last_string_lp: [f32; STRING_COUNT],
     body_dirty: bool,
 }
 
@@ -298,12 +299,14 @@ impl GuitarEngine {
             rms_sq_env: 0.0,
             comp_gain_smooth: 1.0,
             last_bridge_bus: 0.0,
+            last_string_lp: [0.0; STRING_COUNT],
             body_dirty: true,
         }
     }
 
     pub fn new(profile: &'static GuitarProfile) -> Self {
         let mut engine = Self::new_const(profile);
+        engine.sync_open_pitches();
         engine.reconfigure_body();
         engine
     }
@@ -312,23 +315,33 @@ impl GuitarEngine {
         Self::new(&PROFILE_STEEL_DREADNOUGHT)
     }
 
+    fn sync_open_pitches(&mut self) {
+        let open = self.effective_open_midi();
+        for s in 0..STRING_COUNT {
+            self.strings[s].sync_open_pitch(open[s]);
+        }
+    }
+
     pub fn prepare(&mut self, sample_rate: f32, _max_frames: usize) {
         self.sample_rate = clamp(sample_rate, 8_000.0, 192_000.0);
         for s in &mut self.strings {
             s.prepare(self.sample_rate);
         }
+        self.sync_open_pitches();
         self.body.reset();
         self.reconfigure_body();
         self.allocator.reset();
         self.rms_sq_env = 0.0;
         self.comp_gain_smooth = 1.0;
         self.last_bridge_bus = 0.0;
+        self.last_string_lp = [0.0; STRING_COUNT];
     }
 
     pub fn reset(&mut self, seed: u64) {
         for s in &mut self.strings {
             s.reset();
         }
+        self.sync_open_pitches();
         self.body.reset();
         self.allocator.reset();
         self.rng = Rng::new(if seed == 0 { 0x51a7_9b3c_2026_1219 } else { seed });
@@ -339,6 +352,7 @@ impl GuitarEngine {
         self.rms_sq_env = 0.0;
         self.comp_gain_smooth = 1.0;
         self.last_bridge_bus = 0.0;
+        self.last_string_lp = [0.0; STRING_COUNT];
         self.gain_smooth = self.params.master_gain;
     }
 
@@ -363,8 +377,12 @@ impl GuitarEngine {
             GuitarParamId::StringMode => self.params.string_mode = ((v + 0.5) as i32).clamp(0, 1),
             GuitarParamId::TuningPreset => {
                 self.params.tuning_preset = TuningPreset::from_index((v + 0.5) as i32);
+                self.sync_open_pitches();
             }
-            GuitarParamId::Capo => self.params.capo = ((v + 0.5) as i32).clamp(0, 12),
+            GuitarParamId::Capo => {
+                self.params.capo = ((v + 0.5) as i32).clamp(0, 12);
+                self.sync_open_pitches();
+            }
             GuitarParamId::PickPosition => self.params.pick_position = clamp(v, 0.05, 0.50),
             GuitarParamId::PickHardness => self.params.pick_hardness = clamp(v, 0.0, 1.0),
             GuitarParamId::PickNoise => self.params.pick_noise = clamp(v, 0.0, 1.0),
@@ -618,7 +636,7 @@ impl GuitarEngine {
             cc_let_ring: self.cc_let_ring,
         };
         let symp_gain = self.profile.bridge.sympathetic_return * self.params.sympathetic_level;
-        let symp_lp_a = math::one_pole_coeff(1500.0, self.sample_rate);
+        let symp_lp_a = math::one_pole_coeff(950.0, self.sample_rate);
         let target_gain = self.params.master_gain;
         let gain_alpha = 1.0 - math::one_pole_coeff(80.0, self.sample_rate);
         // Ultra-clean true-RMS optical acoustic leveler (28 ms RMS integration -> ZERO bass-cycle ripple,
@@ -647,9 +665,11 @@ impl GuitarEngine {
         for i in 0..frames {
             let mut bridge_sum = 0.0f32;
             let mut tap_sum = 0.0f32;
-            let symp_drive = self.last_bridge_bus * symp_gain;
+            let total_lp = self.last_bridge_bus;
 
             for s in 0..STRING_COUNT {
+                // True cross-string wooden bridge coupling (exclude string `s`'s own force -> zero self-feedback!)
+                let symp_drive = (total_lp - self.last_string_lp[s]) * symp_gain;
                 let (bf, tap) = self.strings[s].process_sample(
                     symp_drive,
                     &self.profile.strings[s],
@@ -657,12 +677,20 @@ impl GuitarEngine {
                     &gp,
                     &mut self.rng,
                 );
+                self.last_string_lp[s] =
+                    sanitize((1.0 - symp_lp_a) * bf + symp_lp_a * self.last_string_lp[s]);
                 bridge_sum += bf;
                 tap_sum += tap;
             }
             // Low-passed wooden bridge bus for warm, musical sympathetic string resonance (zero HF feedback)
-            self.last_bridge_bus =
-                sanitize((1.0 - symp_lp_a) * bridge_sum + symp_lp_a * self.last_bridge_bus);
+            self.last_bridge_bus = sanitize(
+                self.last_string_lp[0]
+                    + self.last_string_lp[1]
+                    + self.last_string_lp[2]
+                    + self.last_string_lp[3]
+                    + self.last_string_lp[4]
+                    + self.last_string_lp[5],
+            );
 
             let (bl, br) = self.body.process_sample(bridge_sum, tap_sum);
             self.gain_smooth += (target_gain - self.gain_smooth) * gain_alpha;
@@ -1027,6 +1055,60 @@ mod tests {
             max_d3 < 0.025,
             "detected micro-click or sympathetic chatter: max|d3|={}",
             max_d3
+        );
+    }
+
+    #[test]
+    fn test_vibrato_toggle_and_sympathetic_isolation_zero_buzz() {
+        let mut eng = GuitarEngine::new(&PROFILE_STEEL_FINGERSTYLE);
+        eng.prepare(48_000.0, 128);
+        eng.reset(123);
+        eng.set_plain_parameter(GuitarParamId::FingerMix, 0.50);
+        eng.set_plain_parameter(GuitarParamId::SympatheticLevel, 0.52);
+        eng.set_plain_parameter(GuitarParamId::VibratoRate, 5.1);
+        eng.set_plain_parameter(GuitarParamId::VibratoDepth, 16.0);
+
+        let mut l = vec![0.0f32; 24_000];
+        let mut r = vec![0.0f32; 24_000];
+
+        // Trigger A4 on string 1 (fret 5) and toggle vibrato ON at 130 ms and OFF at 350 ms
+        eng.handle_event(GuitarEvent::NoteOn {
+            event_id: 1,
+            pitch_semitones: 69.0,
+            velocity: 0.78,
+            articulation: Articulation::Normal,
+            string: Some(1),
+            fret: Some(5),
+            pick_direction: PickDirection::Down,
+            harmonic_node: 0,
+        });
+        eng.process_block(&mut l[0..6240], &mut r[0..6240]);
+
+        eng.handle_event(GuitarEvent::Vibrato {
+            event_id: 1,
+            depth_norm: 0.45,
+        });
+        eng.process_block(&mut l[6240..16_800], &mut r[6240..16_800]);
+
+        eng.handle_event(GuitarEvent::Vibrato {
+            event_id: 1,
+            depth_norm: 0.0,
+        });
+        eng.process_block(&mut l[16_800..24_000], &mut r[16_800..24_000]);
+
+        // Verify ZERO broadband click around vibrato ON (6240) and vibrato OFF (16800)
+        let mut max_d3_vib = 0.0f32;
+        for &center in &[6240usize, 16_800usize] {
+            for i in (center - 64)..(center + 256) {
+                let d3l = (l[i] - 3.0 * l[i - 1] + 3.0 * l[i - 2] - l[i - 3]).abs();
+                let d3r = (r[i] - 3.0 * r[i - 1] + 3.0 * r[i - 2] - r[i - 3]).abs();
+                max_d3_vib = max_d3_vib.max(d3l).max(d3r);
+            }
+        }
+        assert!(
+            max_d3_vib < 0.004,
+            "detected vibrato toggle discontinuity: max|d3|={}",
+            max_d3_vib
         );
     }
 }

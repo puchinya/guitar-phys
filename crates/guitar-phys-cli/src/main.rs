@@ -273,9 +273,13 @@ fn write_wav_stereo_16(path: &Path, l: &[f32], r: &[f32]) -> std::io::Result<()>
     w.write_all(&16u16.to_le_bytes())?;
     w.write_all(b"data")?;
     w.write_all(&data_bytes.to_le_bytes())?;
+    // Deterministic TPDF (+/-1 LSB triangular) dither eliminates 16-bit quantization buzz during quiet fadeouts
+    let mut dither_rng = Rng::new(0xD174_E826_4800_1616);
     for i in 0..n {
-        let sl = (l[i].clamp(-1.0, 1.0) * 32767.0).round() as i16;
-        let sr = (r[i].clamp(-1.0, 1.0) * 32767.0).round() as i16;
+        let dl = (dither_rng.next_bipolar() + dither_rng.next_bipolar()) * 0.5;
+        let dr = (dither_rng.next_bipolar() + dither_rng.next_bipolar()) * 0.5;
+        let sl = (l[i].clamp(-1.0, 1.0) * 32766.0 + dl).round().clamp(-32767.0, 32767.0) as i16;
+        let sr = (r[i].clamp(-1.0, 1.0) * 32766.0 + dr).round().clamp(-32767.0, 32767.0) as i16;
         w.write_all(&sl.to_le_bytes())?;
         w.write_all(&sr.to_le_bytes())?;
     }

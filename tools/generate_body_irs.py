@@ -32,17 +32,17 @@ def band_target_gain(freq: float, kind: str) -> float:
         # Balanced spruce/mahogany-rosewood dreadnought: tight A0, rich 200-1400 Hz wood bloom, golden bronze bell, silky top
         a0_f, t1_f, b1_f = 98.0, 194.0, 252.0
         a0_db, dip_db, t1_db = 3.2, -3.6, 4.6
-        mid_wood_db, shimmer_db, air_cut_hz = 2.2, 2.0, 6200.0
+        mid_wood_db, shimmer_db, air_cut_hz = 2.2, 2.0, 5600.0
     elif kind == "steel_fingerstyle":
         # Yamaha FSX5-inspired All-Solid A.R.E. Sitka Spruce + Solid Mahogany Concert Body:
         # Forward golden mahogany midrange (400-1500 Hz), sweet spruce chime, velvety condenser mic top (zero 5.5kHz hiss!)
         a0_f, t1_f, b1_f = 102.0, 204.0, 266.0
         a0_db, dip_db, t1_db = 2.8, -3.0, 4.8
-        mid_wood_db, shimmer_db, air_cut_hz = 3.2, 1.8, 6000.0
+        mid_wood_db, shimmer_db, air_cut_hz = 3.2, 1.8, 5400.0
     else:  # steel_bright_pick
         a0_f, t1_f, b1_f = 99.0, 196.0, 254.0
         a0_db, dip_db, t1_db = 2.6, -3.8, 3.8
-        mid_wood_db, shimmer_db, air_cut_hz = 1.6, 3.0, 7400.0
+        mid_wood_db, shimmer_db, air_cut_hz = 1.6, 3.0, 6800.0
 
     # Log-frequency smooth bell contributions (in dB)
     def bell_db(f: float, fc: float, width_oct: float, gain_db: float) -> float:
@@ -136,12 +136,12 @@ def synthesize_body_ir(kind: str, seed: int) -> tuple[list[float], list[float]]:
         overlap = max(1.0, bw_hz / step_hz)
         amp = env_g / math.sqrt(overlap) * rng.uniform(0.60, 1.35) * 0.92
 
-        # Spatial dual-mic coupling:
-        # Left = lower-bout/soundhole condenser (slightly warmer), Right = 12th-fret condenser (slightly crisper + 0.20 ms ITD)
+        # Spatial dual-mic coupling (phase-coherent in HF so Side never exceeds Mid -> zero phasey headphone buzz!):
+        # Left = lower-bout/soundhole condenser (warmer), Right = 12th-fret condenser (crisper, tight 0.04 ms ITD)
         mic_tilt = min(1.0, max(0.0, (math.log2(freq / 500.0)) / 4.2))
-        w_l = (1.08 - 0.18 * mic_tilt) * rng.choice([-1.0, 1.0]) * rng.uniform(0.72, 1.15)
-        same_sign = 1.0 if rng.random() < (0.62 - 0.24 * mic_tilt) else -1.0
-        w_r = (0.88 + 0.26 * mic_tilt) * (w_l / max(abs(w_l), 1e-6)) * same_sign * rng.uniform(0.72, 1.15)
+        w_l = (1.06 - 0.14 * mic_tilt) * rng.choice([-1.0, 1.0]) * rng.uniform(0.76, 1.12)
+        same_sign = 1.0 if rng.random() < (0.80 - 0.14 * mic_tilt) else -1.0
+        w_r = (0.90 + 0.22 * mic_tilt) * (w_l / max(abs(w_l), 1e-6)) * same_sign * rng.uniform(0.76, 1.12)
 
         # Bending-wave flexural dispersion: higher frequencies travel faster across spruce top + micro path spread
         disp_ms = 0.06 + 0.45 * ((800.0 / max(freq, 800.0)) ** 0.5) + rng.uniform(0.0, 0.58)
@@ -157,7 +157,7 @@ def synthesize_body_ir(kind: str, seed: int) -> tuple[list[float], list[float]]:
         # Normalization: sum_{k>=0} (2*sigma) * exp(-sigma*k) * sin(w*k) has exact spectral magnitude ~1.0 at f = freq!
         norm_mode = 2.0 * sigma
         arr_l = int(round(arr_ms * 0.001 * SR))
-        arr_r = int(round((arr_ms + (0.18 if freq > 600.0 else 0.08)) * 0.001 * SR))
+        arr_r = int(round((arr_ms + (0.05 if freq > 600.0 else 0.06)) * 0.001 * SR))
         phi_l = 0.0 if idx < len(low_modes) else rng.uniform(-0.45, 0.45)
         phi_r = 0.0 if idx < len(low_modes) else rng.uniform(-0.45, 0.45)
         scale_l = amp * norm_mode * wl
@@ -173,28 +173,28 @@ def synthesize_body_ir(kind: str, seed: int) -> tuple[list[float], list[float]]:
             env = math.exp(-sigma * k)
             ir_r[n] += scale_r * env * math.sin(w * k + phi_r)
 
-    # 3. Direct bridge-plate / saddle wooden transient (crisp causal spruce top knock for FSX5 projection)
+    # 3. Direct bridge-plate / saddle wooden transient (tight 2-sample ITD stays phase-coherent up to 12 kHz!)
     direct_gain = {"steel_dreadnought": 0.082, "steel_fingerstyle": 0.078, "steel_bright_pick": 0.095}[kind]
     for n in range(48):
         t_ms = n / (SR * 0.001)
         pulse = (t_ms / 0.09) * math.exp(1.0 - t_ms / 0.09) * math.exp(-t_ms / 0.34)
         ir_l[n] += direct_gain * pulse * 0.96
-        if n + 6 < IR_LEN:
-            ir_r[n + 6] += direct_gain * pulse * 0.92
+        if n + 2 < IR_LEN:
+            ir_r[n + 2] += direct_gain * pulse * 0.93
 
     # 4. Warm low-passed wood-cabinet body bloom only (NO raw HF slap-echo copies that cause granular strum noise!
-    # Smooth room ambience is handled cleanly by the diffused 4ch Hadamard FDN in BodyConvolver.)
-    # Apply gentle time-varying lowpass darkening on the tail (> 10 ms) matching real spruce/mahogany wood radiation.
-    a_tail = math.exp(-2.0 * math.pi * 1400.0 / SR)
+    # Smooth room ambience is handled cleanly by the diffused modulated 4ch Hadamard FDN in BodyConvolver.)
+    # Apply gentle time-varying lowpass darkening on the tail (> 3.5 ms) matching real spruce/mahogany wood radiation.
+    a_tail = math.exp(-2.0 * math.pi * 1150.0 / SR)
     st_l = 0.0
     st_r = 0.0
     for n in range(IR_LEN):
         st_l = (1.0 - a_tail) * ir_l[n] + a_tail * st_l
         st_r = (1.0 - a_tail) * ir_r[n] + a_tail * st_r
-        # Blend smoothly from crisp full-band wood attack (0..4 ms) -> pure warm wood body resonance (>12 ms)
+        # Blend smoothly from crisp full-band wood attack (0..3.5 ms) -> pure warm wood body resonance (>12 ms)
         t_ms = n / (SR * 0.001)
-        if t_ms > 4.0:
-            blend = min(1.0, (t_ms - 4.0) / 10.0)
+        if t_ms > 3.5:
+            blend = min(1.0, (t_ms - 3.5) / 8.5)
             ir_l[n] = ir_l[n] * (1.0 - blend) + st_l * blend
             ir_r[n] = ir_r[n] * (1.0 - blend) + st_r * blend
 

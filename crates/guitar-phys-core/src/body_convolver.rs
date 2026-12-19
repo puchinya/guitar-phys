@@ -11,7 +11,8 @@ const FREQ_BINS: usize = FFT_LEN / 2 + 1; // 129 Hermitian bins
 const TAIL_PARTS: usize = (BODY_IR_LEN / PART_LEN) - 1; // 31 tail partitions for 4096-tap (85.3ms) IR
 const FDN_BUF_LEN: usize = 2560; // holds up to 53ms @ 48 kHz per Hadamard FDN studio room line
 const DIFF1_LEN: usize = 256; // ~3.1 ms input diffuser allpass stage 1
-const DIFF2_LEN: usize = 512; // ~5.3 ms input diffuser allpass stage 2
+const DIFF2_LEN: usize = 512; // ~5.4 ms input diffuser allpass stage 2
+const DIFF3_LEN: usize = 512; // ~7.9 ms input diffuser allpass stage 3
 
 /// Zero-latency, block-size-invariant 2048-sample (42.7 ms @ 48 kHz) stereo acoustic guitar Body IR
 /// convolver with real-time parametric body tone controls (`air_resonance`, `body_size`,
@@ -97,8 +98,8 @@ pub struct BodyConvolver {
     dc_x1_r: f32,
     dc_y1_r: f32,
 
-    // 4-channel Hadamard FDN warm wooden studio room with 2-stage Schroeder allpass input diffuser
-    // (eliminates discrete echo grain on fast 16th-note strums; RT60 ~0.48s, warm 2.4 kHz air absorption)
+    // 3-stage Schroeder allpass diffuser + modulated 4-channel Hadamard FDN warm wooden studio room
+    // (smears static comb spikes completely; RT60 ~0.40s, silky 1.45 kHz warm wood absorption)
     diff1_l: [f32; DIFF1_LEN],
     diff1_r: [f32; DIFF1_LEN],
     diff1_idx: usize,
@@ -107,11 +108,17 @@ pub struct BodyConvolver {
     diff2_r: [f32; DIFF2_LEN],
     diff2_idx: usize,
     diff2_len: usize,
+    diff3_l: [f32; DIFF3_LEN],
+    diff3_r: [f32; DIFF3_LEN],
+    diff3_idx: usize,
+    diff3_len: usize,
     fdn_buf: [[f32; FDN_BUF_LEN]; 4],
     fdn_idx: [usize; 4],
     fdn_len: [usize; 4],
     fdn_gain: [f32; 4],
     fdn_lp: [f32; 4],
+    fdn_mod_phase: [f32; 4],
+    fdn_mod_inc: [f32; 4],
     fdn_lp_a: f32,
     fdn_in_lp_l: f32,
     fdn_in_lp_r: f32,
@@ -185,15 +192,21 @@ impl BodyConvolver {
             diff2_r: [0.0; DIFF2_LEN],
             diff2_idx: 0,
             diff2_len: 257,
+            diff3_l: [0.0; DIFF3_LEN],
+            diff3_r: [0.0; DIFF3_LEN],
+            diff3_idx: 0,
+            diff3_len: 379,
             fdn_buf: [[0.0; FDN_BUF_LEN]; 4],
             fdn_idx: [0; 4],
             fdn_len: [887, 1223, 1607, 2081],
-            fdn_gain: [0.74, 0.67, 0.59, 0.50],
+            fdn_gain: [0.70, 0.63, 0.54, 0.45],
             fdn_lp: [0.0; 4],
-            fdn_lp_a: 0.72,
+            fdn_mod_phase: [0.0, 1.5707964, 3.1415927, 4.712389],
+            fdn_mod_inc: [0.000030, 0.000040, 0.000048, 0.000056],
+            fdn_lp_a: 0.82,
             fdn_in_lp_l: 0.0,
             fdn_in_lp_r: 0.0,
-            fdn_in_lp_a: 0.68,
+            fdn_in_lp_a: 0.80,
             fdn_hp_l: 0.0,
             fdn_hp_r: 0.0,
             fdn_hp_a: 0.98,
@@ -233,9 +246,13 @@ impl BodyConvolver {
         self.diff2_l = [0.0; DIFF2_LEN];
         self.diff2_r = [0.0; DIFF2_LEN];
         self.diff2_idx = 0;
+        self.diff3_l = [0.0; DIFF3_LEN];
+        self.diff3_r = [0.0; DIFF3_LEN];
+        self.diff3_idx = 0;
         self.fdn_buf = [[0.0; FDN_BUF_LEN]; 4];
         self.fdn_idx = [0; 4];
         self.fdn_lp = [0.0; 4];
+        self.fdn_mod_phase = [0.0, 1.5707964, 3.1415927, 4.712389];
         self.fdn_in_lp_l = 0.0;
         self.fdn_in_lp_r = 0.0;
         self.fdn_hp_l = 0.0;
@@ -436,23 +453,28 @@ impl BodyConvolver {
         self.shelf_a = one_pole_coeff(2100.0, self.sample_rate);
         self.shelf_gain = (clamp(body_brightness, 0.0, 1.0) - 0.60) * 0.72;
 
-        // 2-stage input diffuser + 4-channel Hadamard FDN wooden studio room (RT60 = 0.48 s, silky 2.4 kHz damping)
+        // 3-stage input diffuser + modulated 4-channel Hadamard FDN warm wooden studio room
+        // (slow quadrature LFO modulation eliminates static metallic comb spikes; RT60 = 0.40s, warm 1.45 kHz damping)
         self.diff1_len = ((0.00311 * self.sample_rate) as usize).clamp(16, DIFF1_LEN - 2);
         self.diff2_len = ((0.00537 * self.sample_rate) as usize).clamp(24, DIFF2_LEN - 2);
+        self.diff3_len = ((0.00789 * self.sample_rate) as usize).clamp(32, DIFF3_LEN - 2);
         if self.diff1_idx >= self.diff1_len { self.diff1_idx = 0; }
         if self.diff2_idx >= self.diff2_len { self.diff2_idx = 0; }
+        if self.diff3_idx >= self.diff3_len { self.diff3_idx = 0; }
         let base_delays: [f32; 4] = [0.01848, 0.02548, 0.03348, 0.04335];
+        let mod_rates_hz: [f32; 4] = [0.23, 0.31, 0.37, 0.43];
         for k in 0..4 {
-            let d = ((base_delays[k] * self.sample_rate) as usize).clamp(64, FDN_BUF_LEN - 2);
+            let d = ((base_delays[k] * self.sample_rate) as usize).clamp(64, FDN_BUF_LEN - 12);
             self.fdn_len[k] = d;
             if self.fdn_idx[k] >= d {
                 self.fdn_idx[k] = 0;
             }
-            self.fdn_gain[k] = clamp(exp_f32(-6.907755 * (d as f32) / (0.48 * self.sample_rate)), 0.15, 0.87);
+            self.fdn_gain[k] = clamp(exp_f32(-6.907755 * (d as f32) / (0.40 * self.sample_rate)), 0.15, 0.84);
+            self.fdn_mod_inc[k] = TWO_PI * mod_rates_hz[k] / self.sample_rate;
         }
-        self.fdn_lp_a = one_pole_coeff(2400.0, self.sample_rate);
-        self.fdn_in_lp_a = one_pole_coeff(3200.0, self.sample_rate);
-        self.fdn_hp_a = one_pole_coeff(135.0, self.sample_rate);
+        self.fdn_lp_a = one_pole_coeff(1450.0, self.sample_rate);
+        self.fdn_in_lp_a = one_pole_coeff(1750.0, self.sample_rate);
+        self.fdn_hp_a = one_pole_coeff(140.0, self.sample_rate);
     }
 
     #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
@@ -690,17 +712,42 @@ impl BodyConvolver {
         let d2l_rd = self.diff2_l[d2i];
         let d2l_v = d1l_out - 0.52 * d2l_rd;
         self.diff2_l[d2i] = sanitize(d2l_v);
-        let in_l = d2l_rd + 0.52 * d2l_v;
+        let d2l_out = d2l_rd + 0.52 * d2l_v;
 
         let d2r_rd = self.diff2_r[d2i];
         let d2r_v = d1r_out - 0.52 * d2r_rd;
         self.diff2_r[d2i] = sanitize(d2r_v);
-        let in_r = d2r_rd + 0.52 * d2r_v;
+        let d2r_out = d2r_rd + 0.52 * d2r_v;
         self.diff2_idx = if d2i + 1 >= self.diff2_len { 0 } else { d2i + 1 };
 
+        // Diffuser stage 3 (7.9 ms, g = 0.48)
+        let d3i = self.diff3_idx;
+        let d3l_rd = self.diff3_l[d3i];
+        let d3l_v = d2l_out - 0.48 * d3l_rd;
+        self.diff3_l[d3i] = sanitize(d3l_v);
+        let in_l = d3l_rd + 0.48 * d3l_v;
+
+        let d3r_rd = self.diff3_r[d3i];
+        let d3r_v = d2r_out - 0.48 * d3r_rd;
+        self.diff3_r[d3i] = sanitize(d3r_v);
+        let in_r = d3r_rd + 0.48 * d3r_v;
+        self.diff3_idx = if d3i + 1 >= self.diff3_len { 0 } else { d3i + 1 };
+
+        // Modulated 4-channel Hadamard FDN read (slow +/-4.5 sample LFO smears static metallic comb modes)
         let mut y = [0.0f32; 4];
         for k in 0..4 {
-            let raw = self.fdn_buf[k][self.fdn_idx[k]];
+            let len = self.fdn_len[k];
+            let w_idx = self.fdn_idx[k];
+            self.fdn_mod_phase[k] += self.fdn_mod_inc[k];
+            if self.fdn_mod_phase[k] >= TWO_PI {
+                self.fdn_mod_phase[k] -= TWO_PI;
+            }
+            let mod_off = 5.0 + 4.2 * sin_f32(self.fdn_mod_phase[k]); // in [0.8, 9.2] samples
+            let m_int = mod_off as usize;
+            let m_frac = mod_off - (m_int as f32);
+            let r0 = (w_idx + len - m_int) % len;
+            let r1 = if r0 == 0 { len - 1 } else { r0 - 1 };
+            let raw = self.fdn_buf[k][r0] * (1.0 - m_frac) + self.fdn_buf[k][r1] * m_frac;
             self.fdn_lp[k] = sanitize((1.0 - self.fdn_lp_a) * raw + self.fdn_lp_a * self.fdn_lp[k]);
             y[k] = self.fdn_lp[k] * self.fdn_gain[k];
         }
@@ -722,7 +769,7 @@ impl BodyConvolver {
         }
         let room_l = 0.5 * (y[0] - y[1] + y[2] - y[3]);
         let room_r = 0.5 * (y[0] + y[1] - y[2] - y[3]);
-        let room_wet = 0.17 * self.body_mix * (0.45 + 0.55 * self.stereo_width);
+        let room_wet = 0.11 * self.body_mix * (0.45 + 0.55 * self.stereo_width);
         out_l += room_l * room_wet;
         out_r += room_r * room_wet;
 

@@ -148,11 +148,13 @@ pub struct PhysicalString {
     drift_cents: f32,
     bend_target: f32,
     bend_current: f32,
+    vibrato_target: f32,
     vibrato_expr: f32,
     vibrato_phase: f32,
     pressure_expr: f32,
     brightness_expr: f32,
     last_slide_fret: i32,
+    symp_muted: bool,
 
     // Articulation & damping state
     articulation: Articulation,
@@ -182,6 +184,7 @@ pub struct PhysicalString {
     exc_air_lp_state: f32,
     exc_nail_gain: f32,
     exc_nail_samples: u32,
+    exc_nail_total: u32,
     comb_flush_samples: u32,
     repluck_damp_samples: u32,
     pending_body_tap: f32,
@@ -237,11 +240,13 @@ impl PhysicalString {
             drift_cents: 0.0,
             bend_target: 0.0,
             bend_current: 0.0,
+            vibrato_target: 0.0,
             vibrato_expr: 0.0,
             vibrato_phase: 0.0,
             pressure_expr: 0.0,
             brightness_expr: 0.5,
             last_slide_fret: 0,
+            symp_muted: false,
             articulation: Articulation::Normal,
             let_ring: false,
             note_palm_mute: 0.0,
@@ -267,6 +272,7 @@ impl PhysicalString {
             exc_air_lp_state: 0.0,
             exc_nail_gain: 0.0,
             exc_nail_samples: 0,
+            exc_nail_total: 1,
             comb_flush_samples: 0,
             repluck_damp_samples: 0,
             pending_body_tap: 0.0,
@@ -312,9 +318,12 @@ impl PhysicalString {
         self.active_event_id = 0;
         self.bend_target = 0.0;
         self.bend_current = 0.0;
+        self.vibrato_target = 0.0;
         self.vibrato_expr = 0.0;
+        self.vibrato_phase = 0.0;
         self.pressure_expr = 0.0;
         self.brightness_expr = 0.5;
+        self.symp_muted = false;
         self.hard_mute_remaining = 0;
         self.exc_total_samples = 0;
         self.exc_pos = 0;
@@ -324,6 +333,8 @@ impl PhysicalString {
         self.exc_noise_total = 1;
         self.exc_noise_hp_prev = 0.0;
         self.exc_air_lp_state = 0.0;
+        self.exc_nail_samples = 0;
+        self.exc_nail_total = 1;
         self.comb_flush_samples = 0;
         self.repluck_damp_samples = 0;
         self.pending_body_tap = 0.0;
@@ -338,6 +349,18 @@ impl PhysicalString {
         self.energy_env = 0.0;
         self.age_samples = 0;
         self.quiet_samples = 0;
+    }
+
+    /// Sync an idle string's resting pitch to its physical open tuning (so sympathetic resonance
+    /// resonates at the true open string pitch rather than a default E4).
+    pub fn sync_open_pitch(&mut self, open_midi: f32) {
+        if !self.active {
+            let p = clamp(open_midi, 28.0, 108.0);
+            self.base_pitch = p;
+            self.target_pitch = p;
+            self.current_pitch = p;
+            self.current_fret = 0;
+        }
     }
 
     /// Zero the active waveguide & filter memories cleanly so muted/slept strings never leak ghost audio.
@@ -397,6 +420,7 @@ impl PhysicalString {
         self.active = true;
         self.has_energy = true;
         self.note_held = true;
+        self.symp_muted = false;
         self.active_event_id = p.event_id;
         self.articulation = p.articulation;
         self.velocity_last = vel;
@@ -417,11 +441,15 @@ impl PhysicalString {
         } else {
             0.0
         };
-        self.vibrato_expr = if p.articulation == Articulation::Vibrato {
+        self.vibrato_target = if p.articulation == Articulation::Vibrato {
             0.75
         } else {
             0.0
         };
+        if !was_active {
+            self.vibrato_expr = self.vibrato_target;
+            self.vibrato_phase = 0.0;
+        }
 
         // Natural / artificial harmonic pitch & node handling
         let mut sounding_pitch = clamp(p.pitch_semitones, 28.0, 108.0);
@@ -656,10 +684,11 @@ impl PhysicalString {
             self.exc_noise_samples = ((self.sample_rate * (0.0016 + 0.0024 * eff_vel)) as u32).clamp(20, 260);
             self.exc_noise_total = self.exc_noise_samples.max(1);
 
-            // Fingernail micro-transient when fingerpicking
+            // Fingernail micro-transient when fingerpicking (smooth Hann-windowed, zero step splash)
             self.exc_nail_gain =
-                finger_amt * exc_prof.nail_transient_gain * vel_bright;
-            self.exc_nail_samples = ((self.sample_rate * 0.00060) as u32).clamp(8, 64);
+                finger_amt * exc_prof.nail_transient_gain * vel_bright * 0.45;
+            self.exc_nail_samples = ((self.sample_rate * 0.00075) as u32).clamp(12, 72);
+            self.exc_nail_total = self.exc_nail_samples.max(1);
             self.comb_flush_samples = 0;
 
             // Palm mute: tight woody pitched chug (not dull thud); normal strum: crisp spruce bridge knock
@@ -690,10 +719,13 @@ impl PhysicalString {
         self.note_held = false;
         if cc_let_ring >= 0.5 {
             self.let_ring = true;
+        } else if !self.let_ring {
+            self.symp_muted = true;
         }
     }
 
     pub fn trigger_hard_mute(&mut self, duration_sec: f32, touch_tap: f32) {
+        self.symp_muted = true;
         if !self.active {
             return;
         }
@@ -710,7 +742,7 @@ impl PhysicalString {
     }
 
     pub fn set_vibrato(&mut self, depth_norm: f32) {
-        self.vibrato_expr = clamp(depth_norm, 0.0, 1.0);
+        self.vibrato_target = clamp(depth_norm, 0.0, 1.0);
     }
 
     pub fn set_pressure(&mut self, pressure: f32) {
@@ -758,11 +790,18 @@ impl PhysicalString {
         gp: &GlobalStringParams,
         rng: &mut Rng,
     ) -> (f32, f32) {
+        // Physically damped/muted strings do not accept sympathetic bridge energy
+        let eff_symp = if self.symp_muted || (!self.active && !self.note_held && self.current_fret > 0) {
+            0.0
+        } else {
+            sympathetic_in
+        };
+
         // Zero-chatter wake/sleep gate: once sympathetic energy or a note wakes a string (`has_energy`),
         // keep processing smoothly until energy decays completely below -120 dB and waveguide is cleared!
         // Never gate off when `sympathetic_in` crosses zero!
         if !self.has_energy {
-            if abs_f32(sympathetic_in) < 1e-6
+            if abs_f32(eff_symp) < 1e-6
                 && self.squeak_env < 1e-5
                 && abs_f32(self.xfade_tail) < 1e-6
                 && abs_f32(self.exc_air_lp_state) < 1e-6
@@ -800,8 +839,14 @@ impl PhysicalString {
         let bend_coeff = 0.015; // ~1.4 ms @ 48 kHz
         self.bend_current += (self.bend_target - self.bend_current) * bend_coeff;
 
-        // Vibrato LFO
-        let vib_semitones = if self.vibrato_expr > 0.001 && gp.vibrato_depth_cents > 0.0 {
+        // Smooth vibrato depth (~25 ms 1-pole) so turning vibrato ON/OFF never steps delay_y
+        let vib_alpha = 1.0 - one_pole_coeff(6.5, self.sample_rate);
+        self.vibrato_expr += (self.vibrato_target - self.vibrato_expr) * vib_alpha;
+        if self.vibrato_expr < 1e-4 && self.vibrato_target < 1e-4 {
+            self.vibrato_expr = 0.0;
+            self.vibrato_phase = 0.0;
+        }
+        let vib_semitones = if self.vibrato_expr > 1e-4 && gp.vibrato_depth_cents > 0.0 {
             self.vibrato_phase += TWO_PI * gp.vibrato_rate_hz / self.sample_rate;
             if self.vibrato_phase >= TWO_PI {
                 self.vibrato_phase -= TWO_PI;
@@ -882,9 +927,10 @@ impl PhysicalString {
             hf_y = hf_y.max(0.45);
         }
 
-        // Release damping when left hand lifts (unless let-ring is active)
+        // Release damping when left hand lifts (unless let-ring is active OR unplucked open sympathetic string)
         let let_ring_active = self.let_ring || gp.cc_let_ring >= 0.5;
-        if !self.note_held && !let_ring_active && !self.is_dead_or_brush {
+        let is_open_symp_idle = !self.active && !self.symp_muted && self.current_fret == 0;
+        if !self.note_held && !let_ring_active && !self.is_dead_or_brush && !is_open_symp_idle {
             t60_y = t60_y.min(0.075);
             t60_x = t60_x.min(0.090);
             hf_y = hf_y.max(0.42);
@@ -1031,10 +1077,14 @@ impl PhysicalString {
                 self.exc_air_lp_state *= 0.76;
                 airborne_pick += self.exc_air_lp_state;
             }
-            // Add crisp fingernail micro-transient
+            // Add silky Hann-windowed fingernail micro-transient (zero step discontinuity!)
             if self.exc_nail_samples > 0 {
-                let n_phase = (self.exc_nail_samples as f32) * 0.28;
-                shaped += sin_f32(n_phase) * self.exc_nail_gain;
+                let total = (self.exc_nail_total as f32).max(1.0);
+                let elapsed = total - (self.exc_nail_samples as f32);
+                let u = (elapsed + 0.5) / total;
+                let win = sin_f32(PI * u);
+                let n_phase = TWO_PI * u * 1.5;
+                shaped += sin_f32(n_phase) * win * win * self.exc_nail_gain;
                 self.exc_nail_samples -= 1;
             }
 
@@ -1086,7 +1136,7 @@ impl PhysicalString {
 
         // Write next samples into dual-polarization waveguide rings (strictly linear passive in normal range;
         // C1-continuous soft safety guard only above |x| > 2.5 to prevent numerical runaway).
-        let symp = clamp(sympathetic_in, -0.15, 0.15);
+        let symp = clamp(eff_symp, -0.15, 0.15);
         let raw_next_y = post_y + exc_y + symp * 0.75;
         let raw_next_x = rot_x + exc_x + symp * 0.25;
         #[inline]
