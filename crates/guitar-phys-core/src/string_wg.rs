@@ -1,0 +1,1132 @@
+use crate::math::{
+    abs_f32, clamp, cos_f32, exp_f32, exp2_f32, floor_f32, midi_to_hz, one_pole_coeff, sanitize,
+    sin_f32, tanh_f32, PI, Rng, TWO_PI,
+};
+use crate::profile::{ExcitationProfile, StringProfile};
+
+const WG_BUF_LEN: usize = 4096;
+const WG_BUF_MASK: usize = WG_BUF_LEN - 1;
+const COMB_BUF_LEN: usize = 1024;
+const COMB_BUF_MASK: usize = COMB_BUF_LEN - 1;
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+#[repr(u32)]
+pub enum Articulation {
+    Normal = 1,
+    Hammer = 2,
+    Pull = 3,
+    Slide = 4,
+    Gliss = 5,
+    Bend = 6,
+    Vibrato = 7,
+    Mute = 8,
+    PalmMute = 9,
+    Harmonic = 10,
+    DeadNote = 11,
+    Brush = 12,
+    LetRing = 13,
+    Staccato = 14,
+    Accent = 15,
+}
+
+impl Articulation {
+    pub fn from_id(id: u32) -> Self {
+        match id {
+            2 => Self::Hammer,
+            3 => Self::Pull,
+            4 => Self::Slide,
+            5 => Self::Gliss,
+            6 => Self::Bend,
+            7 => Self::Vibrato,
+            8 => Self::Mute,
+            9 => Self::PalmMute,
+            10 => Self::Harmonic,
+            11 => Self::DeadNote,
+            12 => Self::Brush,
+            13 => Self::LetRing,
+            14 => Self::Staccato,
+            15 => Self::Accent,
+            _ => Self::Normal,
+        }
+    }
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum PickDirection {
+    Auto = 0,
+    Down = 1,
+    Up = 2,
+    Finger = 3,
+    Thumb = 4,
+}
+
+impl PickDirection {
+    pub fn from_i64(v: i64) -> Self {
+        match v {
+            1 => Self::Down,
+            2 => Self::Up,
+            3 => Self::Finger,
+            4 => Self::Thumb,
+            _ => Self::Auto,
+        }
+    }
+}
+
+#[derive(Copy, Clone, Debug)]
+pub struct PluckParams {
+    pub event_id: u64,
+    pub pitch_semitones: f32,
+    pub fret: i32,
+    pub velocity: f32,
+    pub articulation: Articulation,
+    pub pick_direction: PickDirection,
+    pub pick_position: f32,
+    pub pick_hardness: f32,
+    pub pick_noise: f32,
+    pub finger_mix: f32,
+    pub harmonic_node: i32,
+    pub tuning_drift_cents: f32,
+}
+
+#[derive(Copy, Clone, Debug)]
+pub struct GlobalStringParams {
+    pub string_damping: f32,
+    pub inharmonicity: f32,
+    pub palm_mute_depth: f32,
+    pub pitch_glide: f32,
+    pub fret_buzz: f32,
+    pub squeak_level: f32,
+    pub polarization_coupling: f32,
+    pub vibrato_rate_hz: f32,
+    pub vibrato_depth_cents: f32,
+    pub cc_palm_mute: f32,
+    pub cc_let_ring: f32,
+}
+
+/// One physical guitar string with dual-polarization (vertical y + horizontal x)
+/// digital waveguide, Lagrange 3rd-order fractional delay, dispersion allpass,
+/// pick-position comb excitation, fret/slide squeak, and full guitar articulations.
+#[derive(Clone)]
+pub struct PhysicalString {
+    string_index: usize, // 0 = string 1 (high E4) .. 5 = string 6 (low E2)
+    sample_rate: f32,
+
+    // Dual-polarization delay rings
+    ring_y: [f32; WG_BUF_LEN],
+    ring_x: [f32; WG_BUF_LEN],
+    write_idx: usize,
+
+    // Pick-position excitation comb buffer
+    comb_buf: [f32; COMB_BUF_LEN],
+    comb_write: usize,
+
+    // Loop filter states (2-stage cascaded frequency-selective LPF + 3-stage dispersion allpass per polarization)
+    lp_y: f32,
+    lp_y2: f32,
+    lp_x: f32,
+    lp_x2: f32,
+    disp_x1_y: [f32; 3],
+    disp_y1_y: [f32; 3],
+    disp_x1_x: [f32; 3],
+    disp_y1_x: [f32; 3],
+
+    // Lifecycle & event binding
+    pub active: bool,
+    pub note_held: bool,
+    pub active_event_id: u64,
+    pub current_fret: i32,
+
+    // Pitch & continuous modulation state
+    base_pitch: f32,
+    target_pitch: f32,
+    current_pitch: f32,
+    pitch_slew_per_sample: f32,
+    drift_cents: f32,
+    bend_target: f32,
+    bend_current: f32,
+    vibrato_expr: f32,
+    vibrato_phase: f32,
+    pressure_expr: f32,
+    brightness_expr: f32,
+    last_slide_fret: i32,
+
+    // Articulation & damping state
+    articulation: Articulation,
+    let_ring: bool,
+    note_palm_mute: f32,
+    is_dead_or_brush: bool,
+    staccato: bool,
+    hard_mute_remaining: u32,
+    hard_mute_total: u32,
+    harmonic_comb_delay: f32,
+    harmonic_comb_mix: f32,
+    harmonic_comb_decay: f32,
+
+    // Excitation generator state
+    exc_total_samples: u32,
+    exc_pos: u32,
+    exc_amp_y: f32,
+    exc_amp_x: f32,
+    exc_pick_pos: f32,
+    exc_lpf_a: f32,
+    exc_lpf_state: f32,
+    exc_lpf_state2: f32,
+    exc_noise_gain: f32,
+    exc_noise_samples: u32,
+    exc_noise_total: u32,
+    exc_noise_hp_prev: f32,
+    exc_air_lp_state: f32,
+    exc_nail_gain: f32,
+    exc_nail_samples: u32,
+    comb_flush_samples: u32,
+    repluck_damp_samples: u32,
+    pending_body_tap: f32,
+
+    // String squeak (wound string finger slide noise) bandpass state
+    squeak_env: f32,
+    squeak_bp_y1: f32,
+    squeak_bp_y2: f32,
+    squeak_bp_x1: f32,
+    squeak_bp_x2: f32,
+
+    // Smooth crossfade-out tail when re-plucking a vibrating string at a new fret (zero click / zero ghost wave)
+    prev_bridge_out: f32,
+    xfade_tail: f32,
+
+    // Envelope tracking for nonlinear pitch glide & auto-sleep
+    energy_env: f32,
+    age_samples: u32,
+    quiet_samples: u32,
+    velocity_last: f32,
+}
+
+impl PhysicalString {
+    pub const fn new(string_index: usize) -> Self {
+        Self {
+            string_index,
+            sample_rate: 48_000.0,
+            ring_y: [0.0; WG_BUF_LEN],
+            ring_x: [0.0; WG_BUF_LEN],
+            write_idx: 0,
+            comb_buf: [0.0; COMB_BUF_LEN],
+            comb_write: 0,
+            lp_y: 0.0,
+            lp_y2: 0.0,
+            lp_x: 0.0,
+            lp_x2: 0.0,
+            disp_x1_y: [0.0; 3],
+            disp_y1_y: [0.0; 3],
+            disp_x1_x: [0.0; 3],
+            disp_y1_x: [0.0; 3],
+            active: false,
+            note_held: false,
+            active_event_id: 0,
+            current_fret: 0,
+            base_pitch: 64.0,
+            target_pitch: 64.0,
+            current_pitch: 64.0,
+            pitch_slew_per_sample: 0.0,
+            drift_cents: 0.0,
+            bend_target: 0.0,
+            bend_current: 0.0,
+            vibrato_expr: 0.0,
+            vibrato_phase: 0.0,
+            pressure_expr: 0.0,
+            brightness_expr: 0.5,
+            last_slide_fret: 0,
+            articulation: Articulation::Normal,
+            let_ring: false,
+            note_palm_mute: 0.0,
+            is_dead_or_brush: false,
+            staccato: false,
+            hard_mute_remaining: 0,
+            hard_mute_total: 1,
+            harmonic_comb_delay: 0.0,
+            harmonic_comb_mix: 0.0,
+            harmonic_comb_decay: 0.0,
+            exc_total_samples: 0,
+            exc_pos: 0,
+            exc_amp_y: 0.0,
+            exc_amp_x: 0.0,
+            exc_pick_pos: 0.20,
+            exc_lpf_a: 0.5,
+            exc_lpf_state: 0.0,
+            exc_lpf_state2: 0.0,
+            exc_noise_gain: 0.0,
+            exc_noise_samples: 0,
+            exc_noise_total: 1,
+            exc_noise_hp_prev: 0.0,
+            exc_air_lp_state: 0.0,
+            exc_nail_gain: 0.0,
+            exc_nail_samples: 0,
+            comb_flush_samples: 0,
+            repluck_damp_samples: 0,
+            pending_body_tap: 0.0,
+            squeak_env: 0.0,
+            squeak_bp_y1: 0.0,
+            squeak_bp_y2: 0.0,
+            squeak_bp_x1: 0.0,
+            squeak_bp_x2: 0.0,
+            prev_bridge_out: 0.0,
+            xfade_tail: 0.0,
+            energy_env: 0.0,
+            age_samples: 0,
+            quiet_samples: 0,
+            velocity_last: 0.8,
+        }
+    }
+
+    pub fn prepare(&mut self, sample_rate: f32) {
+        self.sample_rate = clamp(sample_rate, 8_000.0, 192_000.0);
+        self.reset();
+    }
+
+    pub fn reset(&mut self) {
+        self.ring_y = [0.0; WG_BUF_LEN];
+        self.ring_x = [0.0; WG_BUF_LEN];
+        self.write_idx = 0;
+        self.comb_buf = [0.0; COMB_BUF_LEN];
+        self.comb_write = 0;
+        self.lp_y = 0.0;
+        self.lp_y2 = 0.0;
+        self.lp_x = 0.0;
+        self.lp_x2 = 0.0;
+        self.disp_x1_y = [0.0; 3];
+        self.disp_y1_y = [0.0; 3];
+        self.disp_x1_x = [0.0; 3];
+        self.disp_y1_x = [0.0; 3];
+        self.active = false;
+        self.note_held = false;
+        self.active_event_id = 0;
+        self.bend_target = 0.0;
+        self.bend_current = 0.0;
+        self.vibrato_expr = 0.0;
+        self.pressure_expr = 0.0;
+        self.brightness_expr = 0.5;
+        self.hard_mute_remaining = 0;
+        self.exc_total_samples = 0;
+        self.exc_pos = 0;
+        self.exc_lpf_state = 0.0;
+        self.exc_lpf_state2 = 0.0;
+        self.exc_noise_samples = 0;
+        self.exc_noise_total = 1;
+        self.exc_noise_hp_prev = 0.0;
+        self.exc_air_lp_state = 0.0;
+        self.comb_flush_samples = 0;
+        self.repluck_damp_samples = 0;
+        self.pending_body_tap = 0.0;
+        self.squeak_env = 0.0;
+        self.squeak_bp_y1 = 0.0;
+        self.squeak_bp_y2 = 0.0;
+        self.squeak_bp_x1 = 0.0;
+        self.squeak_bp_x2 = 0.0;
+        self.prev_bridge_out = 0.0;
+        self.xfade_tail = 0.0;
+        self.energy_env = 0.0;
+        self.age_samples = 0;
+        self.quiet_samples = 0;
+    }
+
+    /// Zero the active waveguide & filter memories cleanly so muted/slept strings never leak ghost audio.
+    fn clear_waveguide(&mut self) {
+        self.ring_y = [0.0; WG_BUF_LEN];
+        self.ring_x = [0.0; WG_BUF_LEN];
+        self.comb_buf = [0.0; COMB_BUF_LEN];
+        self.lp_y = 0.0;
+        self.lp_y2 = 0.0;
+        self.lp_x = 0.0;
+        self.lp_x2 = 0.0;
+        self.disp_x1_y = [0.0; 3];
+        self.disp_y1_y = [0.0; 3];
+        self.disp_x1_x = [0.0; 3];
+        self.disp_y1_x = [0.0; 3];
+        self.comb_flush_samples = 0;
+    }
+
+    /// Uniformly attenuate the entire active delay loop on same-fret re-pluck (no rectangular hole).
+    fn damp_waveguide_uniform(&mut self, factor: f32) {
+        let f0 = midi_to_hz(clamp(self.current_pitch, 28.0, 108.0));
+        let active_len = ((self.sample_rate / f0) as usize + 24).min(WG_BUF_LEN);
+        for k in 0..active_len {
+            let idx = self.write_idx.wrapping_sub(k) & WG_BUF_MASK;
+            self.ring_y[idx] *= factor;
+            self.ring_x[idx] *= factor;
+        }
+        self.lp_y *= factor;
+        self.lp_y2 *= factor;
+        self.lp_x *= factor;
+        self.lp_x2 *= factor;
+        for st in 0..3 {
+            self.disp_x1_y[st] *= factor;
+            self.disp_y1_y[st] *= factor;
+            self.disp_x1_x[st] *= factor;
+            self.disp_y1_x[st] *= factor;
+        }
+        self.comb_buf = [0.0; COMB_BUF_LEN];
+        self.comb_flush_samples = 0;
+    }
+
+    /// Trigger a physical note / articulation on this string.
+    pub fn trigger(
+        &mut self,
+        p: &PluckParams,
+        str_prof: &StringProfile,
+        exc_prof: &ExcitationProfile,
+        rng: &mut Rng,
+    ) {
+        let vel = clamp(p.velocity, 0.02, 1.0);
+        if p.articulation == Articulation::Mute {
+            self.trigger_hard_mute(0.005, 0.015 * vel);
+            return;
+        }
+
+        let was_active = self.active && self.energy_env > 1e-5;
+        self.active = true;
+        self.note_held = true;
+        self.active_event_id = p.event_id;
+        self.articulation = p.articulation;
+        self.velocity_last = vel;
+        self.quiet_samples = 0;
+        self.hard_mute_remaining = 0;
+        self.pressure_expr = 0.0;
+        self.brightness_expr = 0.5;
+        self.bend_target = 0.0;
+        if p.articulation != Articulation::Slide && p.articulation != Articulation::Gliss {
+            self.bend_current = 0.0;
+        }
+
+        self.let_ring = p.articulation == Articulation::LetRing;
+        self.staccato = p.articulation == Articulation::Staccato;
+        self.is_dead_or_brush = matches!(p.articulation, Articulation::DeadNote | Articulation::Brush);
+        self.note_palm_mute = if p.articulation == Articulation::PalmMute {
+            1.0
+        } else {
+            0.0
+        };
+        self.vibrato_expr = if p.articulation == Articulation::Vibrato {
+            0.75
+        } else {
+            0.0
+        };
+
+        // Natural / artificial harmonic pitch & node handling
+        let mut sounding_pitch = clamp(p.pitch_semitones, 28.0, 108.0);
+        self.harmonic_comb_mix = 0.0;
+        self.harmonic_comb_delay = 0.0;
+        self.harmonic_comb_decay = 0.996;
+        if p.articulation == Articulation::Harmonic {
+            let (oct_shift, node_div) = match p.harmonic_node {
+                7 => (19.01955f32, 3.0f32),  // 7th fret -> octave + fifth (3rd harmonic)
+                5 => (24.0f32, 4.0f32),      // 5th fret -> 2 octaves (4th harmonic)
+                _ => (12.0f32, 2.0f32),      // 12th fret -> 1 octave (2nd harmonic)
+            };
+            // If caller passed base fret pitch rather than harmonic pitch, shift when node is explicit
+            if p.harmonic_node > 0 {
+                sounding_pitch = clamp(p.pitch_semitones + oct_shift, 40.0, 112.0);
+            }
+            let f_harm = midi_to_hz(sounding_pitch);
+            self.harmonic_comb_delay = clamp(self.sample_rate / (f_harm * node_div), 2.0, 200.0);
+            self.harmonic_comb_mix = 0.65;
+            self.let_ring = true; // Harmonics naturally ring freely after finger lifts
+        }
+
+        // Micro tuning drift per attack for organic realism
+        self.drift_cents = rng.next_bipolar() * clamp(p.tuning_drift_cents, 0.0, 15.0);
+
+        let prev_fret = self.current_fret;
+        let new_fret = p.fret.clamp(0, 24);
+        self.current_fret = new_fret;
+
+        // Handle legato transitions (Hammer-on, Pull-off, Slide, Gliss)
+        let is_legato = was_active
+            && matches!(
+                p.articulation,
+                Articulation::Hammer
+                    | Articulation::Pull
+                    | Articulation::Slide
+                    | Articulation::Gliss
+            );
+
+        if is_legato {
+            self.base_pitch = sounding_pitch;
+            self.target_pitch = sounding_pitch;
+            self.last_slide_fret = prev_fret;
+            let slide_ms = match p.articulation {
+                Articulation::Hammer => 3.5,
+                Articulation::Pull => 4.0,
+                Articulation::Slide => 52.0,
+                Articulation::Gliss => 85.0,
+                _ => 4.0,
+            };
+            let diff = abs_f32(sounding_pitch - self.current_pitch);
+            let samples = (self.sample_rate * slide_ms * 0.001).max(1.0);
+            self.pitch_slew_per_sample = (diff / samples).max(0.0005);
+
+            // Legato excitation without wiping existing string vibration
+            self.repluck_damp_samples = 0;
+            let amp = vel * 0.42 * str_prof.relative_gain;
+            match p.articulation {
+                Articulation::Hammer => {
+                    // Fret impact pulse: mostly vertical + subtle fret click
+                    self.exc_total_samples = (self.sample_rate * 0.0014).max(8.0) as u32;
+                    self.exc_pos = 0;
+                    self.exc_amp_y = amp * 0.72;
+                    self.exc_amp_x = amp * 0.34;
+                    self.exc_pick_pos = 0.42; // near fret / mid-string
+                    self.exc_lpf_a = one_pole_coeff(2400.0 + 2200.0 * vel, self.sample_rate);
+                    self.exc_noise_gain = 0.08 * vel;
+                    self.exc_noise_samples = (self.sample_rate * 0.0025) as u32;
+                    self.exc_noise_total = self.exc_noise_samples.max(1);
+                    self.exc_nail_gain = 0.0;
+                    self.exc_nail_samples = 0;
+                    self.comb_flush_samples = 0;
+                    self.pending_body_tap += 0.03 * vel;
+                }
+                Articulation::Pull => {
+                    // Left-hand finger release: horizontal-leaning gentle pluck
+                    self.exc_total_samples = (self.sample_rate * 0.0020).max(8.0) as u32;
+                    self.exc_pos = 0;
+                    self.exc_amp_y = amp * 0.46;
+                    self.exc_amp_x = amp * 0.68;
+                    self.exc_pick_pos = 0.36;
+                    self.exc_lpf_a = one_pole_coeff(2000.0 + 1800.0 * vel, self.sample_rate);
+                    self.exc_noise_gain = 0.05 * vel;
+                    self.exc_noise_samples = (self.sample_rate * 0.002) as u32;
+                    self.exc_noise_total = self.exc_noise_samples.max(1);
+                    self.exc_nail_gain = 0.0;
+                    self.exc_nail_samples = 0;
+                    self.comb_flush_samples = 0;
+                }
+                Articulation::Slide | Articulation::Gliss => {
+                    // Continuous pitch glide; trigger subtle squeak on wound strings
+                    self.exc_total_samples = (self.sample_rate * 0.0010).max(4.0) as u32;
+                    self.exc_pos = 0;
+                    self.exc_amp_y = amp * 0.16;
+                    self.exc_amp_x = amp * 0.14;
+                    self.exc_pick_pos = 0.30;
+                    self.exc_lpf_a = one_pole_coeff(1800.0, self.sample_rate);
+                    self.exc_noise_gain = 0.04 * vel;
+                    self.exc_noise_samples = (self.sample_rate * 0.004) as u32;
+                    self.exc_noise_total = self.exc_noise_samples.max(1);
+                    self.exc_nail_gain = 0.0;
+                    self.exc_nail_samples = 0;
+                    self.comb_flush_samples = 0;
+                    let fret_dist = (new_fret - prev_fret).abs().max(1) as f32;
+                    self.squeak_env = clamp(
+                        self.squeak_env + str_prof.wound_factor * (0.28 + 0.08 * fret_dist) * vel,
+                        0.0,
+                        1.0,
+                    );
+                }
+                _ => {}
+            }
+            return;
+        }
+
+        // Standard re-plucked or fresh attack
+        let prev_pitch = self.current_pitch;
+        self.base_pitch = sounding_pitch;
+        self.target_pitch = sounding_pitch;
+        self.current_pitch = sounding_pitch;
+        self.pitch_slew_per_sample = 0.0;
+        self.age_samples = 0;
+        self.last_slide_fret = new_fret;
+        self.repluck_damp_samples = 0;
+
+        if !was_active {
+            // Fresh pluck: guarantee zero leftover ghost waveform from any prior hard-mute or auto-sleep
+            self.clear_waveguide();
+        } else if abs_f32(sounding_pitch - prev_pitch) > 0.25 {
+            // Fret/chord change: smooth 2.5 ms tail crossfade of prior note + clean waveguide at new length
+            self.xfade_tail = sanitize(self.xfade_tail + self.prev_bridge_out);
+            self.clear_waveguide();
+        } else {
+            // Same-fret re-strum: uniformly damp entire active string length (zero rectangular hole)
+            self.damp_waveguide_uniform(0.42);
+        }
+
+        // Accent boost
+        let accent_scale = if p.articulation == Articulation::Accent {
+            1.22
+        } else {
+            1.0
+        };
+        let eff_vel = clamp(vel * accent_scale, 0.02, 1.15);
+
+        // Determine finger vs pick blend from explicit PickDirection + global finger_mix
+        let finger_amt = match p.pick_direction {
+            PickDirection::Finger => clamp(0.85 + 0.15 * p.finger_mix, 0.0, 1.0),
+            PickDirection::Thumb => 1.0,
+            PickDirection::Down | PickDirection::Up => p.finger_mix * 0.35,
+            PickDirection::Auto => p.finger_mix,
+        };
+
+        // Velocity-dependent hardness & brightness (strong monotonic spectral expansion with velocity)
+        let vel_bright = clamp(eff_vel * eff_vel * 0.70 + eff_vel * 0.30, 0.05, 1.0);
+        let eff_hardness = clamp(p.pick_hardness * (0.35 + 0.80 * eff_vel), 0.0, 1.0);
+
+        let pick_ms = exc_prof.pick_pulse_ms_soft
+            + (exc_prof.pick_pulse_ms_hard - exc_prof.pick_pulse_ms_soft) * eff_hardness;
+        let pulse_ms = pick_ms * (1.0 - finger_amt) + exc_prof.finger_pulse_ms * finger_amt;
+
+        let pick_lpf = (exc_prof.pick_lpf_hz_soft * 0.68)
+            + (exc_prof.pick_lpf_hz_hard * 0.86 - exc_prof.pick_lpf_hz_soft * 0.68)
+                * clamp(eff_hardness * vel_bright, 0.0, 1.0);
+        let fret_warmth = 1.0 - clamp((new_fret as f32) * 0.008, 0.0, 0.12);
+        let lpf_hz = (pick_lpf * (1.0 - finger_amt)
+            + (exc_prof.finger_lpf_hz * (0.56 + 0.86 * vel_bright)) * finger_amt)
+            * fret_warmth;
+
+        // Polarization split: Down leans vertical (stronger attack), Up leans slightly more horizontal
+        let mut y_ratio = match p.pick_direction {
+            PickDirection::Up => exc_prof.up_pol_y_ratio,
+            PickDirection::Thumb => 0.74,
+            PickDirection::Finger => 0.62,
+            _ => exc_prof.down_pol_y_ratio,
+        };
+        if p.articulation == Articulation::Harmonic {
+            y_ratio = 0.60;
+        }
+        let x_ratio = 1.0 - y_ratio;
+
+        // Base excitation energy (nonlinearly mapped from velocity; compensates finger softness for balanced loudness)
+        let finger_comp = 1.0 + 0.45 * finger_amt;
+        let vel_gain = (0.14 + 0.86 * eff_vel * eff_vel.min(1.0) * 0.72 + 0.28 * eff_vel)
+            * str_prof.relative_gain
+            * finger_comp;
+
+        // Brush / Dead note / Palm mute adjust excitation envelope & body percussion
+        if self.is_dead_or_brush {
+            let brush_amp = vel_gain * if p.articulation == Articulation::Brush { 0.95 } else { 0.76 };
+            self.exc_total_samples = (self.sample_rate * 0.0010).max(12.0) as u32;
+            self.exc_pos = 0;
+            self.exc_amp_y = brush_amp * 0.62;
+            self.exc_amp_x = brush_amp * 0.48;
+            self.exc_pick_pos = clamp(p.pick_position, 0.10, 0.32);
+            self.exc_lpf_a = one_pole_coeff(4200.0 + 3600.0 * eff_vel, self.sample_rate);
+            self.exc_noise_gain = (0.58 + 0.52 * p.pick_noise) * (0.5 + 0.5 * eff_vel);
+            self.exc_noise_samples = (self.sample_rate * 0.015) as u32;
+            self.exc_noise_total = self.exc_noise_samples.max(1);
+            self.exc_nail_gain = 0.0;
+            self.exc_nail_samples = 0;
+            self.comb_flush_samples = 0;
+            self.pending_body_tap += 0.16 * eff_vel;
+        } else {
+            // Adjust pick position slightly for Up strokes (usually slightly closer to bridge/higher strings)
+            let dir_pos_offset = if p.pick_direction == PickDirection::Up {
+                -0.025
+            } else {
+                0.0
+            };
+            self.exc_pick_pos = clamp(p.pick_position + dir_pos_offset, 0.05, 0.50);
+            self.exc_total_samples = ((self.sample_rate * pulse_ms * 0.001) as u32).clamp(12, 400);
+            self.exc_pos = 0;
+            self.exc_amp_y = vel_gain * y_ratio * 0.96;
+            self.exc_amp_x = vel_gain * x_ratio * 0.96;
+            self.exc_lpf_a = one_pole_coeff(lpf_hz, self.sample_rate);
+
+            // Pick scrape noise ratio (scales super-linearly with velocity for crisp loud attacks)
+            let wound_boost = 0.72 + 0.62 * str_prof.wound_factor;
+            let pick_noise_scale = (1.0 - 0.68 * finger_amt) * p.pick_noise * exc_prof.pick_noise_gain;
+            self.exc_noise_gain = pick_noise_scale * wound_boost * (0.20 + 0.80 * eff_hardness) * vel_bright;
+            self.exc_noise_samples = ((self.sample_rate * (0.0016 + 0.0024 * eff_vel)) as u32).clamp(20, 260);
+            self.exc_noise_total = self.exc_noise_samples.max(1);
+
+            // Fingernail micro-transient when fingerpicking
+            self.exc_nail_gain =
+                finger_amt * exc_prof.nail_transient_gain * vel_bright;
+            self.exc_nail_samples = ((self.sample_rate * 0.00060) as u32).clamp(8, 64);
+            self.comb_flush_samples = 0;
+
+            // Palm mute adds a focused low-mid bridge thump; normal strum adds crisp spruce bridge-plate knock
+            if p.articulation == Articulation::PalmMute {
+                self.pending_body_tap += 0.095 * vel_gain * (0.65 + 0.35 * str_prof.wound_factor);
+            } else {
+                self.pending_body_tap += 0.036 * vel_gain * (0.55 + 0.45 * vel_bright);
+            }
+
+            // Subtle finger-shift squeak only on large position shifts (>= 3 frets) on wound strings
+            let fret_jump = (new_fret - prev_fret).abs();
+            if was_active && fret_jump >= 3 && str_prof.wound_factor > 0.6 {
+                self.squeak_env = clamp(
+                    self.squeak_env + str_prof.wound_factor * 0.06 * (fret_jump as f32).min(6.0) * 0.22,
+                    0.0,
+                    0.32,
+                );
+            }
+        }
+        self.exc_lpf_state = 0.0;
+        self.exc_lpf_state2 = 0.0;
+    }
+
+    pub fn release(&mut self, _release_vel: f32, cc_let_ring: f32) {
+        if !self.active {
+            return;
+        }
+        self.note_held = false;
+        if cc_let_ring >= 0.5 {
+            self.let_ring = true;
+        }
+    }
+
+    pub fn trigger_hard_mute(&mut self, duration_sec: f32, touch_tap: f32) {
+        if !self.active {
+            return;
+        }
+        self.note_held = false;
+        self.let_ring = false;
+        let samples = ((self.sample_rate * clamp(duration_sec, 0.002, 0.020)) as u32).max(32);
+        self.hard_mute_total = samples;
+        self.hard_mute_remaining = samples;
+        self.pending_body_tap += touch_tap;
+    }
+
+    pub fn set_bend(&mut self, semitones: f32) {
+        self.bend_target = clamp(semitones, -24.0, 24.0);
+    }
+
+    pub fn set_vibrato(&mut self, depth_norm: f32) {
+        self.vibrato_expr = clamp(depth_norm, 0.0, 1.0);
+    }
+
+    pub fn set_pressure(&mut self, pressure: f32) {
+        self.pressure_expr = clamp(pressure, 0.0, 1.0);
+    }
+
+    pub fn set_brightness(&mut self, brightness: f32) {
+        self.brightness_expr = clamp(brightness, 0.0, 1.0);
+    }
+
+    /// 3rd-order Lagrange fractional delay read from ring buffer.
+    #[inline]
+    fn read_lagrange3(ring: &[f32; WG_BUF_LEN], write_idx: usize, delay: f32) -> f32 {
+        let d = clamp(delay, 3.0, (WG_BUF_LEN - 8) as f32);
+        let int_d = floor_f32(d) as usize;
+        let frac = d - (int_d as f32); // in [0, 1)
+        // Center 4-point stencil around int_d so frac is in [0, 1): indices int_d-1, int_d, int_d+1, int_d+2
+        let i0 = write_idx.wrapping_sub(int_d - 1) & WG_BUF_MASK;
+        let i1 = write_idx.wrapping_sub(int_d) & WG_BUF_MASK;
+        let i2 = write_idx.wrapping_sub(int_d + 1) & WG_BUF_MASK;
+        let i3 = write_idx.wrapping_sub(int_d + 2) & WG_BUF_MASK;
+
+        let y0 = ring[i0];
+        let y1 = ring[i1];
+        let y2 = ring[i2];
+        let y3 = ring[i3];
+
+        // Lagrange basis for x = frac on nodes {-1, 0, 1, 2}
+        let x = frac;
+        let c0 = -x * (x - 1.0) * (x - 2.0) * (1.0 / 6.0);
+        let c1 = (x + 1.0) * (x - 1.0) * (x - 2.0) * 0.5;
+        let c2 = -(x + 1.0) * x * (x - 2.0) * 0.5;
+        let c3 = (x + 1.0) * x * (x - 1.0) * (1.0 / 6.0);
+        c0 * y0 + c1 * y1 + c2 * y2 + c3 * y3
+    }
+
+    /// Process one audio sample for this string.
+    /// Returns `(bridge_force_to_body, body_tap_transient)`.
+    #[inline]
+    pub fn process_sample(
+        &mut self,
+        sympathetic_in: f32,
+        str_prof: &StringProfile,
+        exc_prof: &ExcitationProfile,
+        gp: &GlobalStringParams,
+        rng: &mut Rng,
+    ) -> (f32, f32) {
+        // Even if inactive, accept sympathetic excitation only if string was previously tuned
+        if !self.active && abs_f32(sympathetic_in) < 1e-6 && self.squeak_env < 1e-5 {
+            return (0.0, 0.0);
+        }
+
+        // Smooth pitch transitions (slide / gliss / hammer / pull)
+        if self.pitch_slew_per_sample > 0.0 && self.current_pitch != self.target_pitch {
+            let diff = self.target_pitch - self.current_pitch;
+            if abs_f32(diff) <= self.pitch_slew_per_sample {
+                self.current_pitch = self.target_pitch;
+                self.pitch_slew_per_sample = 0.0;
+            } else {
+                self.current_pitch += if diff > 0.0 {
+                    self.pitch_slew_per_sample
+                } else {
+                    -self.pitch_slew_per_sample
+                };
+                // Detect integer fret crossing during slide/gliss for fret micro-bump
+                let approx_fret = floor_f32(self.current_pitch + 0.5) as i32;
+                if approx_fret != self.last_slide_fret {
+                    self.last_slide_fret = approx_fret;
+                    if matches!(self.articulation, Articulation::Slide | Articulation::Gliss) {
+                        self.pending_body_tap += 0.014 * self.velocity_last;
+                    }
+                }
+            }
+        }
+
+        // Smooth continuous bend
+        let bend_coeff = 0.015; // ~1.4 ms @ 48 kHz
+        self.bend_current += (self.bend_target - self.bend_current) * bend_coeff;
+
+        // Vibrato LFO
+        let vib_semitones = if self.vibrato_expr > 0.001 && gp.vibrato_depth_cents > 0.0 {
+            self.vibrato_phase += TWO_PI * gp.vibrato_rate_hz / self.sample_rate;
+            if self.vibrato_phase >= TWO_PI {
+                self.vibrato_phase -= TWO_PI;
+            }
+            sin_f32(self.vibrato_phase) * (gp.vibrato_depth_cents * 0.01) * self.vibrato_expr
+        } else {
+            0.0
+        };
+
+        // Nonlinear tension modulation (pitch glide on strong attacks)
+        let glide_cents = clamp(
+            self.energy_env * 28.0 * gp.pitch_glide * exc_prof.pitch_glide_max_cents,
+            0.0,
+            exc_prof.pitch_glide_max_cents,
+        );
+
+        let total_pitch = clamp(
+            self.current_pitch
+                + self.bend_current
+                + vib_semitones
+                + (self.drift_cents + glide_cents) * 0.01,
+            26.0,
+            112.0,
+        );
+        let f0_y = midi_to_hz(total_pitch);
+        let f0_x = f0_y * exp2_f32(str_prof.pol_detune_cents / 1200.0);
+
+        // Compute frequency-dependent damping & dispersion coefficients
+        let pm_eff = clamp(
+            self.note_palm_mute.max(gp.cc_palm_mute) * gp.palm_mute_depth,
+            0.0,
+            1.0,
+        );
+        // Pitch-normalized high-frequency damping (relative to G3 = MIDI 55) + gentle fretted warmth:
+        // Preserves ringing phosphor-bronze bell shimmer on both open and fretted notes.
+        let pitch_hf_scale = clamp(exp2_f32((55.0 - total_pitch) * 0.050), 0.38, 1.95);
+        let fret_hf_absorb = if self.current_fret > 0 {
+            1.02 + clamp((self.current_fret as f32) * 0.010, 0.0, 0.16)
+        } else {
+            1.0
+        };
+        let fret_loss_factor = 1.0 + (self.current_fret as f32) * 0.010;
+        let damp_ctrl = 0.55 + 1.35 * gp.string_damping;
+
+        // Slight brightness lift during bends (increased string tension)
+        let bend_bright = clamp(abs_f32(self.bend_current) * 0.05, 0.0, 0.16);
+        let expr_bright = (self.brightness_expr - 0.5) * 0.25 + bend_bright;
+
+        let mut hf_y = clamp(
+            str_prof.hf_loss_y * damp_ctrl * pitch_hf_scale * fret_hf_absorb - expr_bright * 0.10 + pm_eff * 0.38,
+            0.024,
+            0.78,
+        );
+        let mut hf_x = clamp(
+            str_prof.hf_loss_x * damp_ctrl * pitch_hf_scale * fret_hf_absorb - expr_bright * 0.08 + pm_eff * 0.42,
+            0.018,
+            0.78,
+        );
+
+        // Effective T60 in seconds (pitch-normalized passive decay)
+        let mut t60_y = (str_prof.decay_y_sec / (damp_ctrl * fret_loss_factor)).max(0.08);
+        let mut t60_x = (str_prof.decay_x_sec / (damp_ctrl * fret_loss_factor)).max(0.12);
+
+        if pm_eff > 0.01 {
+            // Palm mute rapidly shortens decay while preserving low thump
+            let pm_scale = 1.0 / (1.0 + pm_eff * 14.0);
+            t60_y *= pm_scale;
+            t60_x *= pm_scale * 0.9;
+        }
+        if self.is_dead_or_brush {
+            t60_y = 0.036;
+            t60_x = 0.044;
+            hf_y = 0.56;
+            hf_x = 0.58;
+        } else if self.staccato && self.age_samples > (self.sample_rate * 0.065) as u32 {
+            t60_y = t60_y.min(0.055);
+            t60_x = t60_x.min(0.065);
+            hf_y = hf_y.max(0.45);
+        }
+
+        // Release damping when left hand lifts (unless let-ring is active)
+        let let_ring_active = self.let_ring || gp.cc_let_ring >= 0.5;
+        if !self.note_held && !let_ring_active && !self.is_dead_or_brush {
+            t60_y = t60_y.min(0.075);
+            t60_x = t60_x.min(0.090);
+            hf_y = hf_y.max(0.42);
+            hf_x = hf_x.max(0.44);
+        }
+
+        // Extra per-note pressure muting
+        if self.pressure_expr > 0.05 {
+            let p_scale = 1.0 / (1.0 + self.pressure_expr * 5.0);
+            t60_y *= p_scale;
+            t60_x *= p_scale;
+            hf_y = clamp(hf_y + self.pressure_expr * 0.22, 0.03, 0.80);
+        }
+
+        // Convert T60 -> per-circulation passive gain g_dc = 10^(-3 / (T60 * f0)) = exp(-6.907755 / (T60 * f0))
+        let mut g_y = clamp(exp_f32(-6.907755 / (t60_y * f0_y).max(0.5)), 0.15, 0.9997);
+        let mut g_x = clamp(exp_f32(-6.907755 / (t60_x * f0_x).max(0.5)), 0.15, 0.9998);
+
+        // Hard mute (.m / damper): smooth rapid damping followed by clean waveguide clear (zero ghost audio)
+        if self.hard_mute_remaining > 0 {
+            let mute_g = exp_f32(-9.0 / (self.hard_mute_total as f32).max(16.0));
+            g_y *= mute_g.max(0.25);
+            g_x *= mute_g.max(0.25);
+            self.hard_mute_remaining -= 1;
+            if self.hard_mute_remaining == 0 {
+                self.xfade_tail = sanitize(self.xfade_tail + self.prev_bridge_out);
+                self.clear_waveguide();
+                self.active = false;
+                self.energy_env = 0.0;
+            }
+        }
+
+        // 2-stage cascaded frequency-selective passive loop LPF (-12 dB/oct per round-trip):
+        // Keeps fundamental & 2nd-5th harmonics singing warmly for 5-9 s while melting harsh >3 kHz
+        // metallic overtones smoothly in ~220 ms like real phosphor-bronze steel strings!
+        let hf_stage_y = clamp(hf_y * 0.62, 0.015, 0.58);
+        let hf_stage_x = clamp(hf_x * 0.62, 0.012, 0.58);
+
+        // 3-stage cascaded dispersion allpass coefficient c in [-0.22, 0.0] for authentic steel-string inharmonicity
+        let disp_c = -clamp(
+            str_prof.inharmonicity_b * 1050.0 * gp.inharmonicity * (1.0 + (self.current_fret as f32) * 0.05),
+            0.0,
+            0.22,
+        );
+
+        // Exact phase delay compensation at f0 for 2-stage LPF and 3-stage APF -> sub-cent pitch accuracy
+        let tau_lp_y = 2.0 * hf_stage_y / (1.0 - hf_stage_y);
+        let tau_lp_x = 2.0 * hf_stage_x / (1.0 - hf_stage_x);
+        let tau_disp = 3.0 * (1.0 - disp_c) / (1.0 + disp_c);
+
+        let delay_y = clamp(self.sample_rate / f0_y - tau_lp_y - tau_disp, 4.0, (WG_BUF_LEN - 10) as f32);
+        let delay_x = clamp(self.sample_rate / f0_x - tau_lp_x - tau_disp, 4.0, (WG_BUF_LEN - 10) as f32);
+
+        // Read delayed traveling waves
+        let delayed_y = Self::read_lagrange3(&self.ring_y, self.write_idx, delay_y);
+        let delayed_x = Self::read_lagrange3(&self.ring_x, self.write_idx, delay_x);
+
+        // 2-stage cascaded passive lowpass loop filter
+        self.lp_y = sanitize((1.0 - hf_stage_y) * delayed_y + hf_stage_y * self.lp_y);
+        self.lp_y2 = sanitize((1.0 - hf_stage_y) * self.lp_y + hf_stage_y * self.lp_y2);
+        self.lp_x = sanitize((1.0 - hf_stage_x) * delayed_x + hf_stage_x * self.lp_x);
+        self.lp_x2 = sanitize((1.0 - hf_stage_x) * self.lp_x + hf_stage_x * self.lp_x2);
+
+        let mut filt_y = self.lp_y2 * g_y;
+        let mut filt_x = self.lp_x2 * g_x;
+
+        // 3-stage cascaded dispersion allpass filter (authentic steel-string stiffness shimmer)
+        for st in 0..3 {
+            let ap_y = disp_c * filt_y + self.disp_x1_y[st] - disp_c * self.disp_y1_y[st];
+            self.disp_x1_y[st] = filt_y;
+            self.disp_y1_y[st] = sanitize(ap_y);
+            filt_y = self.disp_y1_y[st];
+
+            let ap_x = disp_c * filt_x + self.disp_x1_x[st] - disp_c * self.disp_y1_x[st];
+            self.disp_x1_x[st] = filt_x;
+            self.disp_y1_x[st] = sanitize(ap_x);
+            filt_x = self.disp_y1_x[st];
+        }
+
+        // Energy-conserving polarization coupling (small Givens rotation approximation)
+        let theta = str_prof.pol_coupling * (0.25 + 1.5 * gp.polarization_coupling);
+        let c_rot = 1.0 - 0.5 * theta * theta;
+        let s_rot = theta;
+        let rot_y = c_rot * filt_y + s_rot * filt_x;
+        let rot_x = -s_rot * filt_y + c_rot * filt_x;
+
+        // Clean linear passive string feedback (never clip inside waveguide loop)
+        let post_y = rot_y;
+
+        // Excitation sample generation (pick / finger / H/P / brush)
+        // Always flush the full pick-position comb delay so the inverted reflection pulse
+        // cancels DC and establishes true acoustic pick-position harmonic color on low strings.
+        let mut exc_y = 0.0f32;
+        let mut exc_x = 0.0f32;
+        let mut airborne_pick = 0.0f32;
+        let exc_generating =
+            self.exc_pos < self.exc_total_samples || self.exc_noise_samples > 0 || self.exc_nail_samples > 0;
+        if self.repluck_damp_samples == 0 && (exc_generating || self.comb_flush_samples > 0) {
+            let mut raw = 0.0f32;
+            // Area-normalized excitation so finger & hard pick both keep natural acoustic fullness
+            let ref_len = self.sample_rate * 0.0012;
+            let area_norm = (ref_len / (self.exc_total_samples as f32).max(1.0)).clamp(0.70, 1.85);
+            if self.exc_pos < self.exc_total_samples {
+                // Asymmetric pick-release velocity pulse with organic micro stick-slip texture
+                let phase = (self.exc_pos as f32 + 0.5) / (self.exc_total_samples as f32);
+                let shape = if phase < 0.76 {
+                    let u = phase / 0.76;
+                    u * u * (3.0 - 2.0 * u)
+                } else {
+                    let u = (1.0 - phase) / 0.24;
+                    u * u
+                };
+                let stick_slip = 1.0 + 0.14 * rng.next_bipolar() * self.velocity_last;
+                raw += shape * area_norm * stick_slip;
+                self.exc_pos += 1;
+            }
+            // 2-pole cascaded pluck shaping (-12 dB/oct finite pick width rolloff -> eliminates harpsichord edge!)
+            self.exc_lpf_state = (1.0 - self.exc_lpf_a) * raw + self.exc_lpf_a * self.exc_lpf_state;
+            let a2 = self.exc_lpf_a * 0.78;
+            self.exc_lpf_state2 = (1.0 - a2) * self.exc_lpf_state + a2 * self.exc_lpf_state2;
+            let mut shaped = self.exc_lpf_state2 * 1.16;
+
+            // Add high-passed, envelope-tapered pick scrape noise burst:
+            // Split between string excitation and band-limited (~5.5 kHz) airborne celluloid-on-winding click.
+            // Brush/DeadNote uses restrained airborne gain so 6-string muted strokes never create harsh static spikes.
+            if self.exc_noise_samples > 0 {
+                let n = rng.next_bipolar();
+                let hp = n - self.exc_noise_hp_prev;
+                self.exc_noise_hp_prev = n * 0.76;
+                let env = (self.exc_noise_samples as f32) / (self.exc_noise_total as f32).max(1.0);
+                let burst = hp * env * env * self.exc_noise_gain;
+                let air_scale = if self.is_dead_or_brush { 0.045 } else { 0.16 };
+                shaped += burst * if self.is_dead_or_brush { 0.42 } else { 0.55 };
+                let raw_air = burst * air_scale * (self.exc_amp_y + self.exc_amp_x);
+                self.exc_air_lp_state = 0.52 * raw_air + 0.48 * self.exc_air_lp_state;
+                airborne_pick += self.exc_air_lp_state;
+                self.exc_noise_samples -= 1;
+            } else {
+                self.exc_air_lp_state *= 0.48;
+                airborne_pick += self.exc_air_lp_state;
+            }
+            // Add crisp fingernail micro-transient
+            if self.exc_nail_samples > 0 {
+                let n_phase = (self.exc_nail_samples as f32) * 0.28;
+                shaped += sin_f32(n_phase) * self.exc_nail_gain;
+                self.exc_nail_samples -= 1;
+            }
+
+            // Pick-position comb filter: e_comb(n) = e(n) - 0.88 * e(n - beta * D)
+            let comb_d = clamp(self.exc_pick_pos * delay_y, 2.0, (COMB_BUF_LEN - 6) as f32);
+            if exc_generating {
+                let flush_needed = (floor_f32(comb_d) as u32 + 12).min((COMB_BUF_LEN - 4) as u32);
+                if flush_needed > self.comb_flush_samples {
+                    self.comb_flush_samples = flush_needed;
+                }
+            } else if self.comb_flush_samples > 0 {
+                self.comb_flush_samples -= 1;
+            }
+
+            self.comb_buf[self.comb_write] = shaped;
+            let ci0 = self.comb_write.wrapping_sub(floor_f32(comb_d) as usize) & COMB_BUF_MASK;
+            let ci1 = self.comb_write.wrapping_sub(floor_f32(comb_d) as usize + 1) & COMB_BUF_MASK;
+            let cfrac = comb_d - floor_f32(comb_d);
+            let comb_delayed = self.comb_buf[ci0] * (1.0 - cfrac) + self.comb_buf[ci1] * cfrac;
+            self.comb_write = (self.comb_write + 1) & COMB_BUF_MASK;
+
+            // Finite pick width (~0.88 reflection depth) yields natural comb color without hollowness
+            let comb_out = shaped - 0.88 * comb_delayed;
+
+            // Apply brief harmonic node comb suppression when harmonic articulation is active
+            let final_exc = if self.harmonic_comb_mix > 0.01 && self.harmonic_comb_delay > 1.0 {
+                let hd = self.harmonic_comb_delay as usize;
+                let hi = self.comb_write.wrapping_sub(hd) & COMB_BUF_MASK;
+                let h_out = comb_out + self.harmonic_comb_mix * self.comb_buf[hi];
+                self.harmonic_comb_mix *= self.harmonic_comb_decay;
+                h_out * 0.65
+            } else {
+                comb_out
+            };
+
+            exc_y = final_exc * self.exc_amp_y;
+            exc_x = final_exc * self.exc_amp_x;
+        } else {
+            self.comb_buf[self.comb_write] = 0.0;
+            self.comb_write = (self.comb_write + 1) & COMB_BUF_MASK;
+            // Subtle pick-on-vibrating-string pre-release collision brush during rapid re-strumming
+            if self.repluck_damp_samples > 0 {
+                let n = rng.next_bipolar();
+                let hp = n - self.exc_noise_hp_prev;
+                self.exc_noise_hp_prev = n * 0.72;
+                airborne_pick += hp * 0.045 * self.exc_noise_gain * (self.exc_amp_y + self.exc_amp_x);
+            }
+        }
+
+        // Write next samples into dual-polarization waveguide rings (strictly linear passive in normal range;
+        // C1-continuous soft safety guard only above |x| > 2.5 to prevent numerical runaway).
+        let symp = clamp(sympathetic_in, -0.15, 0.15);
+        let raw_next_y = post_y + exc_y + symp * 0.75;
+        let raw_next_x = rot_x + exc_x + symp * 0.25;
+        #[inline]
+        fn wg_guard(x: f32) -> f32 {
+            let ax = abs_f32(x);
+            if ax <= 2.5 {
+                x
+            } else {
+                let mag = 2.5 + 1.0 * tanh_f32(ax - 2.5);
+                if x < 0.0 { -mag } else { mag }
+            }
+        }
+        let next_y = sanitize(wg_guard(raw_next_y));
+        let next_x = sanitize(wg_guard(raw_next_x));
+
+        self.ring_y[self.write_idx] = next_y;
+        self.ring_x[self.write_idx] = next_x;
+        self.write_idx = (self.write_idx + 1) & WG_BUF_MASK;
+
+        // Track string amplitude envelope (for pitch glide and auto-sleep)
+        let inst_amp = abs_f32(next_y) + abs_f32(next_x);
+        if inst_amp > self.energy_env {
+            self.energy_env += (inst_amp - self.energy_env) * 0.08;
+        } else {
+            self.energy_env *= 0.9992;
+        }
+        self.age_samples = self.age_samples.saturating_add(1);
+
+        // Subtle, natural broad-Q wound-string finger squeak (never whistles)
+        let mut squeak_out = 0.0f32;
+        if self.squeak_env > 1e-4 && gp.squeak_level > 0.001 {
+            let f_sq = clamp(
+                exc_prof.squeak_freq_hz * (0.86 + 0.03 * (self.string_index as f32)),
+                1400.0,
+                self.sample_rate * 0.35,
+            );
+            let q_soft = clamp(exc_prof.squeak_q * 0.52, 2.5, 5.0);
+            let r_sq = clamp(exp_f32(-PI * f_sq / (q_soft * self.sample_rate)), 0.0, 0.990);
+            let a1_sq = -2.0 * r_sq * cos_f32(TWO_PI * f_sq / self.sample_rate);
+            let a2_sq = r_sq * r_sq;
+            let n = rng.next_bipolar() * self.squeak_env * gp.squeak_level * 0.065;
+            let y_sq = (1.0 - r_sq) * (n - self.squeak_bp_x2) - a1_sq * self.squeak_bp_y1 - a2_sq * self.squeak_bp_y2;
+            self.squeak_bp_x2 = self.squeak_bp_x1;
+            self.squeak_bp_x1 = n;
+            self.squeak_bp_y2 = self.squeak_bp_y1;
+            self.squeak_bp_y1 = sanitize(y_sq);
+            squeak_out = self.squeak_bp_y1;
+            self.squeak_env *= 0.9975;
+        }
+
+        // Auto-sleep when decayed below -100 dB
+        if self.active && self.exc_pos >= self.exc_total_samples && inst_amp < 1e-5 {
+            self.quiet_samples += 1;
+            if self.quiet_samples > (self.sample_rate * 0.12) as u32 {
+                self.clear_waveguide();
+                self.active = false;
+                self.energy_env = 0.0;
+            }
+        } else {
+            self.quiet_samples = 0;
+        }
+
+        // Bridge force: vertical polarization couples strongly to top plate, horizontal weakly
+        let raw_bridge = (next_y * 0.80 + next_x * 0.20) * str_prof.bridge_admittance;
+        self.prev_bridge_out = raw_bridge;
+        let fade_tail = self.xfade_tail;
+        self.xfade_tail *= 0.968;
+        if abs_f32(self.xfade_tail) < 1e-5 {
+            self.xfade_tail = 0.0;
+        }
+        let bridge_force = raw_bridge + fade_tail + squeak_out + airborne_pick;
+
+        let tap = self.pending_body_tap;
+        self.pending_body_tap *= 0.82;
+        if abs_f32(self.pending_body_tap) < 1e-5 {
+            self.pending_body_tap = 0.0;
+        }
+
+        (bridge_force, tap)
+    }
+}

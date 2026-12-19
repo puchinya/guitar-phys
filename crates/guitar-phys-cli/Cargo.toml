@@ -1,0 +1,8 @@
+[package]
+name = "guitar-phys-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+guitar-phys-core = { path = "../guitar-phys-core" }

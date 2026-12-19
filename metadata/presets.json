@@ -1,0 +1,359 @@
+{
+  "schema_version": 1,
+  "presets": [
+    {
+      "id": 1,
+      "key": "steel_dreadnought",
+      "name": "Steel Dreadnought",
+      "category": "Acoustic Guitar",
+      "description": "Balanced spruce/rosewood dreadnought acoustic guitar for strumming and singer-songwriter accompaniment.",
+      "parameters": {
+        "master_gain": 0.74,
+        "guitar_model": "steel_dreadnought",
+        "string_mode": "strict_6string",
+        "tuning_preset": "standard",
+        "capo": 0,
+        "pick_position": 0.19,
+        "pick_hardness": 0.58,
+        "pick_noise": 0.44,
+        "finger_mix": 0.0,
+        "fret_buzz": 0.18,
+        "squeak_level": 0.34,
+        "string_damping": 0.28,
+        "inharmonicity": 0.36,
+        "palm_mute_depth": 0.74,
+        "pitch_glide": 0.28,
+        "sympathetic_level": 0.30,
+        "tuning_drift": 1.6,
+        "polarization_coupling": 0.50,
+        "body_size": 0.56,
+        "body_mix": 0.78,
+        "body_air_resonance": 0.54,
+        "body_brightness": 0.62,
+        "stereo_width": 0.60,
+        "mic_blend": 0.56,
+        "vibrato_rate": 5.4,
+        "vibrato_depth": 22.0
+      },
+      "physics": {
+        "strings": [
+          { "inharmonicity_b": 0.00016, "decay_y_sec": 1.70, "decay_x_sec": 5.6, "hf_loss_y": 0.105, "hf_loss_x": 0.058, "pol_detune_cents": 0.90, "pol_coupling": 0.0052, "bridge_admittance": 1.08, "wound_factor": 0.00, "relative_gain": 1.12 },
+          { "inharmonicity_b": 0.00012, "decay_y_sec": 2.00, "decay_x_sec": 6.4, "hf_loss_y": 0.098, "hf_loss_x": 0.054, "pol_detune_cents": 0.82, "pol_coupling": 0.0048, "bridge_admittance": 1.05, "wound_factor": 0.00, "relative_gain": 1.10 },
+          { "inharmonicity_b": 0.000095, "decay_y_sec": 2.30, "decay_x_sec": 7.2, "hf_loss_y": 0.095, "hf_loss_x": 0.052, "pol_detune_cents": 0.74, "pol_coupling": 0.0044, "bridge_admittance": 1.02, "wound_factor": 0.75, "relative_gain": 1.04 },
+          { "inharmonicity_b": 0.000080, "decay_y_sec": 2.65, "decay_x_sec": 8.0, "hf_loss_y": 0.092, "hf_loss_x": 0.050, "pol_detune_cents": 0.65, "pol_coupling": 0.0040, "bridge_admittance": 0.98, "wound_factor": 0.90, "relative_gain": 0.96 },
+          { "inharmonicity_b": 0.000070, "decay_y_sec": 3.00, "decay_x_sec": 9.0, "hf_loss_y": 0.088, "hf_loss_x": 0.048, "pol_detune_cents": 0.58, "pol_coupling": 0.0036, "bridge_admittance": 0.94, "wound_factor": 1.00, "relative_gain": 0.90 },
+          { "inharmonicity_b": 0.000060, "decay_y_sec": 3.40, "decay_x_sec": 10.0, "hf_loss_y": 0.086, "hf_loss_x": 0.046, "pol_detune_cents": 0.52, "pol_coupling": 0.0033, "bridge_admittance": 0.90, "wound_factor": 1.00, "relative_gain": 0.85 }
+        ],
+        "excitation": {
+          "pick_pulse_ms_soft": 2.3,
+          "pick_pulse_ms_hard": 0.50,
+          "pick_lpf_hz_soft": 1650.0,
+          "pick_lpf_hz_hard": 8800.0,
+          "pick_noise_gain": 0.48,
+          "finger_pulse_ms": 2.8,
+          "finger_lpf_hz": 2650.0,
+          "nail_transient_gain": 0.38,
+          "repluck_damp_ms": 2.2,
+          "down_pol_y_ratio": 0.74,
+          "up_pol_y_ratio": 0.60,
+          "pitch_glide_max_cents": 11.0,
+          "squeak_freq_hz": 3200.0,
+          "squeak_q": 8.5
+        },
+        "bridge": {
+          "sympathetic_return": 0.0016,
+          "direct_feed_gain": 0.36,
+          "body_drive_gain": 0.90,
+          "residual_lpf_hz": 6800.0,
+          "residual_gain": 0.42
+        },
+        "body": {
+          "mode_freq_hz": [
+            98.0, 186.0, 236.0, 348.0,
+            432.0, 514.0, 611.0, 718.0,
+            842.0, 976.0, 1135.0, 1308.0,
+            1510.0, 1735.0, 1985.0, 2265.0,
+            2580.0, 2930.0, 3315.0, 3745.0,
+            4220.0, 4740.0, 5310.0, 5940.0
+          ],
+          "mode_q": [
+            6.5, 9.0, 8.5, 8.0,
+            8.0, 7.8, 7.5, 7.2,
+            7.0, 6.8, 6.5, 6.2,
+            6.0, 5.8, 5.5, 5.2,
+            5.0, 4.8, 4.6, 4.4,
+            4.2, 4.0, 3.8, 3.6
+          ],
+          "mode_gain": [
+            0.38, 0.50, 0.34, 0.28,
+            0.32, 0.29, 0.28, 0.27,
+            0.26, 0.25, 0.24, 0.24,
+            0.23, 0.24, 0.27, 0.28,
+            0.28, 0.27, 0.26, 0.24,
+            0.22, 0.19, 0.16, 0.13
+          ],
+          "mode_pan": [
+            -0.34, -0.22, -0.16, -0.12,
+             0.18, -0.20,  0.24, -0.16,
+             0.28, -0.26,  0.22, -0.18,
+             0.30, -0.24,  0.28, -0.20,
+             0.34, -0.24,  0.30, -0.22,
+             0.32, -0.24,  0.28, -0.20
+          ],
+          "hole_mic_weight": [
+            0.96, 0.88, 0.80, 0.72,
+            0.66, 0.60, 0.56, 0.52,
+            0.48, 0.46, 0.44, 0.42,
+            0.40, 0.38, 0.36, 0.34,
+            0.32, 0.30, 0.28, 0.26,
+            0.24, 0.22, 0.20, 0.18
+          ],
+          "neck_mic_weight": [
+            0.30, 0.44, 0.52, 0.60,
+            0.68, 0.74, 0.78, 0.82,
+            0.85, 0.88, 0.90, 0.92,
+            0.94, 0.96, 0.98, 1.00,
+            1.00, 1.00, 1.00, 0.98,
+            0.96, 0.94, 0.90, 0.86
+          ]
+        }
+      }
+    },
+    {
+      "id": 2,
+      "key": "steel_fingerstyle",
+      "name": "Steel Fingerstyle OM",
+      "category": "Acoustic Guitar",
+      "description": "Intimate OM-body steel acoustic tuned for fingerpicking, arpeggios, and solo guitar clarity.",
+      "parameters": {
+        "master_gain": 0.80,
+        "guitar_model": "steel_fingerstyle",
+        "string_mode": "strict_6string",
+        "tuning_preset": "standard",
+        "capo": 0,
+        "pick_position": 0.26,
+        "pick_hardness": 0.44,
+        "pick_noise": 0.24,
+        "finger_mix": 0.78,
+        "fret_buzz": 0.12,
+        "squeak_level": 0.36,
+        "string_damping": 0.22,
+        "inharmonicity": 0.34,
+        "palm_mute_depth": 0.68,
+        "pitch_glide": 0.20,
+        "sympathetic_level": 0.36,
+        "tuning_drift": 1.3,
+        "polarization_coupling": 0.55,
+        "body_size": 0.48,
+        "body_mix": 0.80,
+        "body_air_resonance": 0.50,
+        "body_brightness": 0.64,
+        "stereo_width": 0.66,
+        "mic_blend": 0.62,
+        "vibrato_rate": 5.2,
+        "vibrato_depth": 20.0
+      },
+      "physics": {
+        "strings": [
+          { "inharmonicity_b": 0.00014, "decay_y_sec": 2.15, "decay_x_sec": 6.6, "hf_loss_y": 0.088, "hf_loss_x": 0.050, "pol_detune_cents": 0.84, "pol_coupling": 0.0052, "bridge_admittance": 1.10, "wound_factor": 0.00, "relative_gain": 1.15 },
+          { "inharmonicity_b": 0.00011, "decay_y_sec": 2.50, "decay_x_sec": 7.4, "hf_loss_y": 0.084, "hf_loss_x": 0.047, "pol_detune_cents": 0.76, "pol_coupling": 0.0048, "bridge_admittance": 1.07, "wound_factor": 0.00, "relative_gain": 1.12 },
+          { "inharmonicity_b": 0.000090, "decay_y_sec": 2.85, "decay_x_sec": 8.2, "hf_loss_y": 0.082, "hf_loss_x": 0.046, "pol_detune_cents": 0.68, "pol_coupling": 0.0044, "bridge_admittance": 1.04, "wound_factor": 0.75, "relative_gain": 1.06 },
+          { "inharmonicity_b": 0.000075, "decay_y_sec": 3.25, "decay_x_sec": 9.0, "hf_loss_y": 0.080, "hf_loss_x": 0.044, "pol_detune_cents": 0.62, "pol_coupling": 0.0040, "bridge_admittance": 1.00, "wound_factor": 0.90, "relative_gain": 1.00 },
+          { "inharmonicity_b": 0.000065, "decay_y_sec": 3.65, "decay_x_sec": 10.0, "hf_loss_y": 0.076, "hf_loss_x": 0.042, "pol_detune_cents": 0.54, "pol_coupling": 0.0036, "bridge_admittance": 0.96, "wound_factor": 1.00, "relative_gain": 0.96 },
+          { "inharmonicity_b": 0.000058, "decay_y_sec": 4.10, "decay_x_sec": 11.0, "hf_loss_y": 0.074, "hf_loss_x": 0.040, "pol_detune_cents": 0.48, "pol_coupling": 0.0033, "bridge_admittance": 0.94, "wound_factor": 1.00, "relative_gain": 0.94 }
+        ],
+        "excitation": {
+          "pick_pulse_ms_soft": 2.4,
+          "pick_pulse_ms_hard": 0.68,
+          "pick_lpf_hz_soft": 1600.0,
+          "pick_lpf_hz_hard": 7400.0,
+          "pick_noise_gain": 0.22,
+          "finger_pulse_ms": 2.5,
+          "finger_lpf_hz": 2800.0,
+          "nail_transient_gain": 0.42,
+          "repluck_damp_ms": 2.0,
+          "down_pol_y_ratio": 0.66,
+          "up_pol_y_ratio": 0.56,
+          "pitch_glide_max_cents": 9.0,
+          "squeak_freq_hz": 3300.0,
+          "squeak_q": 9.0
+        },
+        "bridge": {
+          "sympathetic_return": 0.0020,
+          "direct_feed_gain": 0.34,
+          "body_drive_gain": 0.92,
+          "residual_lpf_hz": 7200.0,
+          "residual_gain": 0.40
+        },
+        "body": {
+          "mode_freq_hz": [
+            107.0, 201.0, 254.0, 372.0,
+            468.0, 558.0, 662.0, 778.0,
+            912.0, 1055.0, 1225.0, 1412.0,
+            1625.0, 1865.0, 2130.0, 2430.0,
+            2760.0, 3130.0, 3540.0, 3995.0,
+            4495.0, 5045.0, 5650.0, 6310.0
+          ],
+          "mode_q": [
+            6.5, 9.5, 8.5, 8.2,
+            8.2, 8.0, 7.6, 7.4,
+            7.0, 6.8, 6.5, 6.2,
+            6.0, 5.8, 5.5, 5.2,
+            5.0, 4.8, 4.6, 4.4,
+            4.2, 4.0, 3.8, 3.6
+          ],
+          "mode_gain": [
+            0.34, 0.48, 0.34, 0.30,
+            0.36, 0.32, 0.30, 0.29,
+            0.28, 0.27, 0.26, 0.26,
+            0.25, 0.26, 0.29, 0.30,
+            0.29, 0.28, 0.26, 0.24,
+            0.22, 0.19, 0.16, 0.13
+          ],
+          "mode_pan": [
+            -0.34, -0.24, -0.18, -0.14,
+             0.20, -0.22,  0.26, -0.18,
+             0.32, -0.26,  0.24, -0.20,
+             0.34, -0.24,  0.30, -0.22,
+             0.36, -0.26,  0.32, -0.24,
+             0.35, -0.26,  0.30, -0.22
+          ],
+          "hole_mic_weight": [
+            0.94, 0.86, 0.78, 0.74,
+            0.66, 0.62, 0.58, 0.54,
+            0.50, 0.48, 0.46, 0.44,
+            0.42, 0.40, 0.38, 0.36,
+            0.34, 0.32, 0.30, 0.28,
+            0.26, 0.24, 0.22, 0.20
+          ],
+          "neck_mic_weight": [
+            0.34, 0.48, 0.56, 0.64,
+            0.72, 0.76, 0.80, 0.84,
+            0.86, 0.88, 0.90, 0.92,
+            0.94, 0.96, 0.98, 1.00,
+            1.00, 1.00, 1.00, 0.98,
+            0.96, 0.94, 0.92, 0.88
+          ]
+        }
+      }
+    },
+    {
+      "id": 3,
+      "key": "steel_bright_pick",
+      "name": "Steel Bright Pick",
+      "category": "Acoustic Guitar",
+      "description": "Crisp, articulate steel acoustic with bridge-side pick attack for 16th-note pop strumming.",
+      "parameters": {
+        "master_gain": 0.72,
+        "guitar_model": "steel_bright_pick",
+        "string_mode": "strict_6string",
+        "tuning_preset": "standard",
+        "capo": 0,
+        "pick_position": 0.14,
+        "pick_hardness": 0.74,
+        "pick_noise": 0.50,
+        "finger_mix": 0.0,
+        "fret_buzz": 0.22,
+        "squeak_level": 0.30,
+        "string_damping": 0.32,
+        "inharmonicity": 0.40,
+        "palm_mute_depth": 0.78,
+        "pitch_glide": 0.34,
+        "sympathetic_level": 0.24,
+        "tuning_drift": 1.8,
+        "polarization_coupling": 0.46,
+        "body_size": 0.54,
+        "body_mix": 0.72,
+        "body_air_resonance": 0.48,
+        "body_brightness": 0.72,
+        "stereo_width": 0.56,
+        "mic_blend": 0.60,
+        "vibrato_rate": 5.6,
+        "vibrato_depth": 24.0
+      },
+      "physics": {
+        "strings": [
+          { "inharmonicity_b": 0.00017, "decay_y_sec": 1.50, "decay_x_sec": 5.0, "hf_loss_y": 0.088, "hf_loss_x": 0.050, "pol_detune_cents": 0.94, "pol_coupling": 0.0050, "bridge_admittance": 1.08, "wound_factor": 0.00, "relative_gain": 1.12 },
+          { "inharmonicity_b": 0.00013, "decay_y_sec": 1.75, "decay_x_sec": 5.7, "hf_loss_y": 0.084, "hf_loss_x": 0.047, "pol_detune_cents": 0.86, "pol_coupling": 0.0046, "bridge_admittance": 1.06, "wound_factor": 0.00, "relative_gain": 1.10 },
+          { "inharmonicity_b": 0.00010, "decay_y_sec": 2.00, "decay_x_sec": 6.4, "hf_loss_y": 0.082, "hf_loss_x": 0.045, "pol_detune_cents": 0.76, "pol_coupling": 0.0042, "bridge_admittance": 1.02, "wound_factor": 0.75, "relative_gain": 1.04 },
+          { "inharmonicity_b": 0.000085, "decay_y_sec": 2.30, "decay_x_sec": 7.2, "hf_loss_y": 0.078, "hf_loss_x": 0.043, "pol_detune_cents": 0.68, "pol_coupling": 0.0038, "bridge_admittance": 0.98, "wound_factor": 0.90, "relative_gain": 0.96 },
+          { "inharmonicity_b": 0.000075, "decay_y_sec": 2.65, "decay_x_sec": 8.0, "hf_loss_y": 0.076, "hf_loss_x": 0.041, "pol_detune_cents": 0.60, "pol_coupling": 0.0035, "bridge_admittance": 0.94, "wound_factor": 1.00, "relative_gain": 0.92 },
+          { "inharmonicity_b": 0.000065, "decay_y_sec": 3.00, "decay_x_sec": 9.0, "hf_loss_y": 0.074, "hf_loss_x": 0.039, "pol_detune_cents": 0.54, "pol_coupling": 0.0032, "bridge_admittance": 0.90, "wound_factor": 1.00, "relative_gain": 0.87 }
+        ],
+        "excitation": {
+          "pick_pulse_ms_soft": 1.8,
+          "pick_pulse_ms_hard": 0.42,
+          "pick_lpf_hz_soft": 2100.0,
+          "pick_lpf_hz_hard": 10000.0,
+          "pick_noise_gain": 0.56,
+          "finger_pulse_ms": 2.4,
+          "finger_lpf_hz": 2800.0,
+          "nail_transient_gain": 0.40,
+          "repluck_damp_ms": 1.6,
+          "down_pol_y_ratio": 0.78,
+          "up_pol_y_ratio": 0.64,
+          "pitch_glide_max_cents": 13.0,
+          "squeak_freq_hz": 3400.0,
+          "squeak_q": 8.5
+        },
+        "bridge": {
+          "sympathetic_return": 0.0014,
+          "direct_feed_gain": 0.40,
+          "body_drive_gain": 0.86,
+          "residual_lpf_hz": 7800.0,
+          "residual_gain": 0.46
+        },
+        "body": {
+          "mode_freq_hz": [
+            101.0, 191.0, 242.0, 358.0,
+            446.0, 532.0, 631.0, 742.0,
+            872.0, 1008.0, 1172.0, 1352.0,
+            1558.0, 1790.0, 2048.0, 2335.0,
+            2660.0, 3020.0, 3415.0, 3860.0,
+            4350.0, 4885.0, 5470.0, 6120.0
+          ],
+          "mode_q": [
+            6.0, 8.5, 8.0, 7.8,
+            7.8, 7.5, 7.2, 7.0,
+            6.8, 6.5, 6.2, 6.0,
+            5.8, 5.5, 5.2, 5.0,
+            4.8, 4.6, 4.4, 4.2,
+            4.0, 3.8, 3.6, 3.5
+          ],
+          "mode_gain": [
+            0.34, 0.44, 0.30, 0.26,
+            0.30, 0.28, 0.28, 0.27,
+            0.27, 0.27, 0.27, 0.27,
+            0.26, 0.27, 0.30, 0.31,
+            0.31, 0.30, 0.29, 0.27,
+            0.25, 0.22, 0.18, 0.15
+          ],
+          "mode_pan": [
+            -0.36, -0.24, -0.18, -0.14,
+             0.18, -0.22,  0.26, -0.16,
+             0.30, -0.28,  0.24, -0.18,
+             0.34, -0.24,  0.28, -0.20,
+             0.36, -0.25,  0.30, -0.22,
+             0.34, -0.26,  0.28, -0.20
+          ],
+          "hole_mic_weight": [
+            0.92, 0.84, 0.78, 0.72,
+            0.64, 0.60, 0.56, 0.52,
+            0.48, 0.46, 0.44, 0.42,
+            0.40, 0.38, 0.36, 0.34,
+            0.32, 0.30, 0.28, 0.26,
+            0.24, 0.22, 0.20, 0.18
+          ],
+          "neck_mic_weight": [
+            0.34, 0.48, 0.54, 0.62,
+            0.70, 0.74, 0.78, 0.82,
+            0.86, 0.88, 0.90, 0.92,
+            0.94, 0.96, 0.98, 1.00,
+            1.00, 1.00, 1.00, 0.98,
+            0.96, 0.94, 0.92, 0.88
+          ]
+        }
+      }
+    }
+  ]
+}

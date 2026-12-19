@@ -1,0 +1,56 @@
+plugin interface GuitarPhys {
+  abi: "1.0"
+  id: "net.puchinya.soraotodsl.guitar-phys"
+  name: "GuitarPhys"
+  version: "0.1.0"
+  kind: instrument
+  control_modulation_max_quantum: 64
+
+  audio {
+    output main: AudioStereo
+  }
+
+  events {
+    input notes: "soraoto-note-v1"
+  }
+
+  enum GuitarModel { steel_dreadnought steel_fingerstyle steel_bright_pick }
+  enum StringMode { strict_6string poly_fallback }
+  enum TuningPreset { standard drop_d dadgad open_g open_d }
+
+  // Output & master
+  parameter master_gain: Norm { id: 1 default: 0.72 range: 0.0..1.0 automation: sample_accurate modulation: control smoothing: 6ms }
+  parameter guitar_model: Enum<GuitarModel> { id: 2 default: steel_dreadnought automation: none modulation: none }
+  parameter string_mode: Enum<StringMode> { id: 3 default: strict_6string automation: none modulation: none }
+  parameter tuning_preset: Enum<TuningPreset> { id: 4 default: standard automation: none modulation: none }
+  parameter capo: Int { id: 5 default: 0 range: 0..12 automation: none modulation: none }
+
+  // Excitation (pick / finger / noises)
+  parameter pick_position: Norm { id: 6 default: 0.20 range: 0.05..0.50 automation: sample_accurate modulation: control smoothing: 4ms }
+  parameter pick_hardness: Norm { id: 7 default: 0.58 range: 0.0..1.0 automation: sample_accurate modulation: control }
+  parameter pick_noise: Norm { id: 8 default: 0.38 range: 0.0..1.0 automation: sample_accurate modulation: control }
+  parameter finger_mix: Norm { id: 9 default: 0.0 range: 0.0..1.0 automation: sample_accurate modulation: control }
+  parameter fret_buzz: Norm { id: 10 default: 0.22 range: 0.0..1.0 automation: sample_accurate modulation: control }
+  parameter squeak_level: Norm { id: 11 default: 0.32 range: 0.0..1.0 automation: sample_accurate modulation: control }
+
+  // String physics
+  parameter string_damping: Norm { id: 12 default: 0.30 range: 0.0..1.0 automation: sample_accurate modulation: control }
+  parameter inharmonicity: Norm { id: 13 default: 0.42 range: 0.0..1.0 automation: sample_accurate modulation: control }
+  parameter palm_mute_depth: Norm { id: 14 default: 0.72 range: 0.0..1.0 automation: sample_accurate modulation: control }
+  parameter pitch_glide: Norm { id: 15 default: 0.38 range: 0.0..1.0 automation: sample_accurate modulation: control }
+  parameter sympathetic_level: Norm { id: 16 default: 0.28 range: 0.0..1.0 automation: sample_accurate modulation: control }
+  parameter tuning_drift: Cent { id: 17 default: 1.8 range: 0.0..15.0 automation: sample_accurate modulation: control }
+  parameter polarization_coupling: Norm { id: 18 default: 0.45 range: 0.0..1.0 automation: sample_accurate modulation: control }
+
+  // Body & radiation
+  parameter body_size: Norm { id: 19 default: 0.58 range: 0.0..1.0 automation: none modulation: none }
+  parameter body_mix: Norm { id: 20 default: 0.76 range: 0.0..1.0 automation: sample_accurate modulation: control }
+  parameter body_air_resonance: Norm { id: 21 default: 0.62 range: 0.0..1.0 automation: sample_accurate modulation: control }
+  parameter body_brightness: Norm { id: 22 default: 0.52 range: 0.0..1.0 automation: sample_accurate modulation: control }
+
+  // Stereo & vibrato
+  parameter stereo_width: Norm { id: 23 default: 0.56 range: 0.0..1.0 automation: sample_accurate modulation: control }
+  parameter mic_blend: Norm { id: 24 default: 0.48 range: 0.0..1.0 automation: sample_accurate modulation: control }
+  parameter vibrato_rate: Hz { id: 25 default: 5.4hz range: 1.0hz..10.0hz scale: linear automation: sample_accurate modulation: control }
+  parameter vibrato_depth: Cent { id: 26 default: 22.0 range: 0.0..80.0 automation: sample_accurate modulation: control }
+}

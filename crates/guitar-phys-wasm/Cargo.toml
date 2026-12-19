@@ -1,0 +1,12 @@
+[package]
+name = "guitar-phys-wasm"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+soraoto-plugin-abi = { path = "../soraoto-plugin-abi" }
+guitar-phys-core = { path = "../guitar-phys-core" }

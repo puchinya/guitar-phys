@@ -1,0 +1,199 @@
+{
+  "abi_major": 1,
+  "abi_minor": 0,
+  "id": "net.puchinya.soraotodsl.guitar-phys",
+  "vendor": "soraotoDSL",
+  "name": "GuitarPhys",
+  "version": "0.1.0",
+  "kinds": [
+    "instrument"
+  ],
+  "max_instances": 64,
+  "compatible_plugin_ids": [],
+  "required_wasm_features": [
+    "simd128"
+  ],
+  "required_host_features": [],
+  "optional_host_features": [],
+  "process_context_requirements": [],
+  "supports_f64": false,
+  "supports_in_place": false,
+  "deterministic_dsp": true,
+  "distributable": false,
+  "process_modes": [
+    "realtime",
+    "offline"
+  ],
+  "io_modes": [
+    "simple",
+    "offline"
+  ],
+  "units": [
+    {
+      "id": 0,
+      "parent_id": null,
+      "name": "Root",
+      "program_list_id": 1
+    }
+  ],
+  "audio_buses": [
+    {
+      "id": 2,
+      "name": "Main Out",
+      "unit_id": 0,
+      "direction": "output",
+      "role": "main",
+      "sample_semantics": "audio",
+      "default_active": true,
+      "required": true,
+      "supported_layouts": [
+        {
+          "kind": "speakers",
+          "channels": [
+            "L",
+            "R"
+          ]
+        }
+      ]
+    }
+  ],
+  "event_buses": [
+    {
+      "id": 1,
+      "name": "Notes",
+      "direction": "input",
+      "unit_id": 0,
+      "channel_count": 16,
+      "channel_unit_overrides": [],
+      "dialects": [
+        "soraoto-note-v1"
+      ]
+    }
+  ],
+  "routing_hints": [],
+  "articulations": [
+    { "id": 1, "semantic_id": "normal", "name": "Normal", "short_name": "norm", "unit_id": 0, "category": "guitar" },
+    { "id": 2, "semantic_id": "hammer", "name": "Hammer-On", "short_name": "H", "unit_id": 0, "category": "guitar" },
+    { "id": 3, "semantic_id": "pull", "name": "Pull-Off", "short_name": "P", "unit_id": 0, "category": "guitar" },
+    { "id": 4, "semantic_id": "slide", "name": "Slide", "short_name": "sl", "unit_id": 0, "category": "guitar" },
+    { "id": 5, "semantic_id": "gliss", "name": "Glissando", "short_name": "gliss", "unit_id": 0, "category": "guitar" },
+    { "id": 6, "semantic_id": "bend", "name": "Bend", "short_name": "bend", "unit_id": 0, "category": "guitar" },
+    { "id": 7, "semantic_id": "vibrato", "name": "Vibrato", "short_name": "vib", "unit_id": 0, "category": "guitar" },
+    { "id": 8, "semantic_id": "mute", "name": "Mute", "short_name": "mute", "unit_id": 0, "category": "guitar" },
+    { "id": 9, "semantic_id": "palm_mute", "name": "Palm Mute", "short_name": "PM", "unit_id": 0, "category": "guitar" },
+    { "id": 10, "semantic_id": "harmonic", "name": "Harmonic", "short_name": "harm", "unit_id": 0, "category": "guitar" },
+    { "id": 11, "semantic_id": "dead_note", "name": "Dead Note", "short_name": "x", "unit_id": 0, "category": "guitar" },
+    { "id": 12, "semantic_id": "vendor:net.puchinya.guitar-phys:brush", "name": "Brush", "short_name": "brush", "unit_id": 0, "category": "guitar" },
+    { "id": 13, "semantic_id": "vendor:net.puchinya.guitar-phys:let_ring", "name": "Let Ring", "short_name": "LR", "unit_id": 0, "category": "guitar" },
+    { "id": 14, "semantic_id": "staccato", "name": "Staccato", "short_name": "stacc", "unit_id": 0, "category": "guitar" },
+    { "id": 15, "semantic_id": "accent", "name": "Accent", "short_name": "acc", "unit_id": 0, "category": "guitar" }
+  ],
+  "note_expressions": [
+    {
+      "id": 1,
+      "name": "Pitch Bend",
+      "short_name": "Pitch",
+      "unit_id": 0,
+      "value": { "kind": "numeric", "unit": "semitone", "default": 0.0, "min": -24.0, "max": 24.0, "step_count": 0, "display_precision": 2, "flags": { "bipolar": true, "one_shot": false, "absolute": false } },
+      "associated_parameter_id": null
+    },
+    {
+      "id": 2,
+      "name": "Pressure",
+      "short_name": "Press",
+      "unit_id": 0,
+      "value": { "kind": "numeric", "unit": "norm", "default": 0.0, "min": 0.0, "max": 1.0, "step_count": 0, "display_precision": 2, "flags": { "bipolar": false, "one_shot": false, "absolute": true } },
+      "associated_parameter_id": null
+    },
+    {
+      "id": 3,
+      "name": "Timbre (Pick Position)",
+      "short_name": "Timbre",
+      "unit_id": 0,
+      "value": { "kind": "numeric", "unit": "norm", "default": 0.5, "min": 0.0, "max": 1.0, "step_count": 0, "display_precision": 2, "flags": { "bipolar": false, "one_shot": false, "absolute": true } },
+      "associated_parameter_id": 6
+    },
+    {
+      "id": 6,
+      "name": "Brightness",
+      "short_name": "Bright",
+      "unit_id": 0,
+      "value": { "kind": "numeric", "unit": "norm", "default": 0.5, "min": 0.0, "max": 1.0, "step_count": 0, "display_precision": 2, "flags": { "bipolar": false, "one_shot": false, "absolute": true } },
+      "associated_parameter_id": null
+    },
+    {
+      "id": 7,
+      "name": "Vibrato Depth",
+      "short_name": "Vib",
+      "unit_id": 0,
+      "value": { "kind": "numeric", "unit": "norm", "default": 0.0, "min": 0.0, "max": 1.0, "step_count": 0, "display_precision": 2, "flags": { "bipolar": false, "one_shot": false, "absolute": true } },
+      "associated_parameter_id": 26
+    },
+    {
+      "id": 65537,
+      "name": "Guitar String",
+      "short_name": "Str",
+      "unit_id": 0,
+      "value": { "kind": "integer", "unit": null, "default": 0, "min": 0, "max": 6, "display_precision": 0, "flags": { "bipolar": false, "one_shot": true, "absolute": true } },
+      "associated_parameter_id": null
+    },
+    {
+      "id": 65538,
+      "name": "Guitar Fret",
+      "short_name": "Fret",
+      "unit_id": 0,
+      "value": { "kind": "integer", "unit": null, "default": -1, "min": -1, "max": 24, "display_precision": 0, "flags": { "bipolar": false, "one_shot": true, "absolute": true } },
+      "associated_parameter_id": null
+    },
+    {
+      "id": 65539,
+      "name": "Pick Direction",
+      "short_name": "Dir",
+      "unit_id": 0,
+      "value": { "kind": "integer", "unit": null, "default": 0, "min": 0, "max": 4, "display_precision": 0, "flags": { "bipolar": false, "one_shot": true, "absolute": true } },
+      "associated_parameter_id": null
+    },
+    {
+      "id": 65540,
+      "name": "Harmonic Node",
+      "short_name": "Node",
+      "unit_id": 0,
+      "value": { "kind": "integer", "unit": null, "default": 0, "min": 0, "max": 19, "display_precision": 0, "flags": { "bipolar": false, "one_shot": true, "absolute": true } },
+      "associated_parameter_id": null
+    }
+  ],
+  "controllers": [
+    { "id": 1, "path": "guitar.palm_mute", "name": "Palm Mute", "unit_id": 0, "default": 0.0 },
+    { "id": 2, "path": "guitar.let_ring", "name": "Let Ring", "unit_id": 0, "default": 0.0 },
+    { "id": 3, "path": "guitar.damper", "name": "All Strings Damper", "unit_id": 0, "default": 0.0 },
+    { "id": 4, "path": "guitar.pick_position", "name": "Pick Position", "unit_id": 0, "default": 0.3333333333333333 }
+  ],
+  "parameters": [
+    { "id": 1, "path": "master_gain", "name": "Master Gain", "unit_id": 0, "type": "float", "unit": "norm", "default": 0.72, "min": 0.0, "max": 1.0, "enum_values": null, "scale": { "kind": "linear" }, "interpolation": "linear", "automation": "sample_accurate", "modulation": { "kind": "control", "max_quantum_samples": 64 } },
+    { "id": 2, "path": "guitar_model", "name": "Guitar Model", "unit_id": 0, "type": "enum", "unit": null, "default": "steel_dreadnought", "min": 0, "max": 2, "enum_values": ["steel_dreadnought", "steel_fingerstyle", "steel_bright_pick"], "scale": { "kind": "linear" }, "interpolation": "step", "automation": "none", "modulation": { "kind": "none" } },
+    { "id": 3, "path": "string_mode", "name": "String Mode", "unit_id": 0, "type": "enum", "unit": null, "default": "strict_6string", "min": 0, "max": 1, "enum_values": ["strict_6string", "poly_fallback"], "scale": { "kind": "linear" }, "interpolation": "step", "automation": "none", "modulation": { "kind": "none" } },
+    { "id": 4, "path": "tuning_preset", "name": "Tuning Preset", "unit_id": 0, "type": "enum", "unit": null, "default": "standard", "min": 0, "max": 4, "enum_values": ["standard", "drop_d", "dadgad", "open_g", "open_d"], "scale": { "kind": "linear" }, "interpolation": "step", "automation": "none", "modulation": { "kind": "none" } },
+    { "id": 5, "path": "capo", "name": "Capo", "unit_id": 0, "type": "int", "unit": null, "default": 0, "min": 0, "max": 12, "enum_values": null, "scale": { "kind": "linear" }, "interpolation": "step", "automation": "none", "modulation": { "kind": "none" } },
+    { "id": 6, "path": "pick_position", "name": "Pick Position", "unit_id": 0, "type": "float", "unit": "norm", "default": 0.20, "min": 0.05, "max": 0.50, "enum_values": null, "scale": { "kind": "linear" }, "interpolation": "linear", "automation": "sample_accurate", "modulation": { "kind": "control", "max_quantum_samples": 64 } },
+    { "id": 7, "path": "pick_hardness", "name": "Pick Hardness", "unit_id": 0, "type": "float", "unit": "norm", "default": 0.58, "min": 0.0, "max": 1.0, "enum_values": null, "scale": { "kind": "linear" }, "interpolation": "linear", "automation": "sample_accurate", "modulation": { "kind": "control", "max_quantum_samples": 64 } },
+    { "id": 8, "path": "pick_noise", "name": "Pick Noise", "unit_id": 0, "type": "float", "unit": "norm", "default": 0.36, "min": 0.0, "max": 1.0, "enum_values": null, "scale": { "kind": "linear" }, "interpolation": "linear", "automation": "sample_accurate", "modulation": { "kind": "control", "max_quantum_samples": 64 } },
+    { "id": 9, "path": "finger_mix", "name": "Finger Mix", "unit_id": 0, "type": "float", "unit": "norm", "default": 0.0, "min": 0.0, "max": 1.0, "enum_values": null, "scale": { "kind": "linear" }, "interpolation": "linear", "automation": "sample_accurate", "modulation": { "kind": "control", "max_quantum_samples": 64 } },
+    { "id": 10, "path": "fret_buzz", "name": "Fret Buzz", "unit_id": 0, "type": "float", "unit": "norm", "default": 0.22, "min": 0.0, "max": 1.0, "enum_values": null, "scale": { "kind": "linear" }, "interpolation": "linear", "automation": "sample_accurate", "modulation": { "kind": "control", "max_quantum_samples": 64 } },
+    { "id": 11, "path": "squeak_level", "name": "String Squeak", "unit_id": 0, "type": "float", "unit": "norm", "default": 0.32, "min": 0.0, "max": 1.0, "enum_values": null, "scale": { "kind": "linear" }, "interpolation": "linear", "automation": "sample_accurate", "modulation": { "kind": "control", "max_quantum_samples": 64 } },
+    { "id": 12, "path": "string_damping", "name": "String Damping", "unit_id": 0, "type": "float", "unit": "norm", "default": 0.30, "min": 0.0, "max": 1.0, "enum_values": null, "scale": { "kind": "linear" }, "interpolation": "linear", "automation": "sample_accurate", "modulation": { "kind": "control", "max_quantum_samples": 64 } },
+    { "id": 13, "path": "inharmonicity", "name": "Inharmonicity", "unit_id": 0, "type": "float", "unit": "norm", "default": 0.42, "min": 0.0, "max": 1.0, "enum_values": null, "scale": { "kind": "linear" }, "interpolation": "linear", "automation": "sample_accurate", "modulation": { "kind": "control", "max_quantum_samples": 64 } },
+    { "id": 14, "path": "palm_mute_depth", "name": "Palm Mute Depth", "unit_id": 0, "type": "float", "unit": "norm", "default": 0.72, "min": 0.0, "max": 1.0, "enum_values": null, "scale": { "kind": "linear" }, "interpolation": "linear", "automation": "sample_accurate", "modulation": { "kind": "control", "max_quantum_samples": 64 } },
+    { "id": 15, "path": "pitch_glide", "name": "Pitch Glide", "unit_id": 0, "type": "float", "unit": "norm", "default": 0.38, "min": 0.0, "max": 1.0, "enum_values": null, "scale": { "kind": "linear" }, "interpolation": "linear", "automation": "sample_accurate", "modulation": { "kind": "control", "max_quantum_samples": 64 } },
+    { "id": 16, "path": "sympathetic_level", "name": "Sympathetic Resonance", "unit_id": 0, "type": "float", "unit": "norm", "default": 0.28, "min": 0.0, "max": 1.0, "enum_values": null, "scale": { "kind": "linear" }, "interpolation": "linear", "automation": "sample_accurate", "modulation": { "kind": "control", "max_quantum_samples": 64 } },
+    { "id": 17, "path": "tuning_drift", "name": "Tuning Drift", "unit_id": 0, "type": "float", "unit": "cent", "default": 1.8, "min": 0.0, "max": 15.0, "enum_values": null, "scale": { "kind": "linear" }, "interpolation": "linear", "automation": "sample_accurate", "modulation": { "kind": "control", "max_quantum_samples": 64 } },
+    { "id": 18, "path": "polarization_coupling", "name": "Polarization Coupling", "unit_id": 0, "type": "float", "unit": "norm", "default": 0.45, "min": 0.0, "max": 1.0, "enum_values": null, "scale": { "kind": "linear" }, "interpolation": "linear", "automation": "sample_accurate", "modulation": { "kind": "control", "max_quantum_samples": 64 } },
+    { "id": 19, "path": "body_size", "name": "Body Size", "unit_id": 0, "type": "float", "unit": "norm", "default": 0.58, "min": 0.0, "max": 1.0, "enum_values": null, "scale": { "kind": "linear" }, "interpolation": "step", "automation": "none", "modulation": { "kind": "none" } },
+    { "id": 20, "path": "body_mix", "name": "Body Mix", "unit_id": 0, "type": "float", "unit": "norm", "default": 0.78, "min": 0.0, "max": 1.0, "enum_values": null, "scale": { "kind": "linear" }, "interpolation": "linear", "automation": "sample_accurate", "modulation": { "kind": "control", "max_quantum_samples": 64 } },
+    { "id": 21, "path": "body_air_resonance", "name": "Body Air Resonance", "unit_id": 0, "type": "float", "unit": "norm", "default": 0.64, "min": 0.0, "max": 1.0, "enum_values": null, "scale": { "kind": "linear" }, "interpolation": "linear", "automation": "sample_accurate", "modulation": { "kind": "control", "max_quantum_samples": 64 } },
+    { "id": 22, "path": "body_brightness", "name": "Body Brightness", "unit_id": 0, "type": "float", "unit": "norm", "default": 0.52, "min": 0.0, "max": 1.0, "enum_values": null, "scale": { "kind": "linear" }, "interpolation": "linear", "automation": "sample_accurate", "modulation": { "kind": "control", "max_quantum_samples": 64 } },
+    { "id": 23, "path": "stereo_width", "name": "Stereo Width", "unit_id": 0, "type": "float", "unit": "norm", "default": 0.56, "min": 0.0, "max": 1.0, "enum_values": null, "scale": { "kind": "linear" }, "interpolation": "linear", "automation": "sample_accurate", "modulation": { "kind": "control", "max_quantum_samples": 64 } },
+    { "id": 24, "path": "mic_blend", "name": "Mic Blend", "unit_id": 0, "type": "float", "unit": "norm", "default": 0.48, "min": 0.0, "max": 1.0, "enum_values": null, "scale": { "kind": "linear" }, "interpolation": "linear", "automation": "sample_accurate", "modulation": { "kind": "control", "max_quantum_samples": 64 } },
+    { "id": 25, "path": "vibrato_rate", "name": "Vibrato Rate", "unit_id": 0, "type": "float", "unit": "hz", "default": 5.4, "min": 1.0, "max": 10.0, "enum_values": null, "scale": { "kind": "linear" }, "interpolation": "linear", "automation": "sample_accurate", "modulation": { "kind": "control", "max_quantum_samples": 64 } },
+    { "id": 26, "path": "vibrato_depth", "name": "Vibrato Depth", "unit_id": 0, "type": "float", "unit": "cent", "default": 22.0, "min": 0.0, "max": 80.0, "enum_values": null, "scale": { "kind": "linear" }, "interpolation": "linear", "automation": "sample_accurate", "modulation": { "kind": "control", "max_quantum_samples": 64 } }
+  ]
+}

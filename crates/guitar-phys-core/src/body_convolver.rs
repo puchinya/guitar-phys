@@ -1,0 +1,749 @@
+use crate::generated_body_irs::{BodyIrData, BODY_IR_LEN};
+use crate::math::{clamp, cos_f32, exp_f32, one_pole_coeff, sanitize, sin_f32, TWO_PI};
+use crate::profile::BridgeProfile;
+
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+use core::arch::wasm32::{f32x4, f32x4_add, f32x4_extract_lane, f32x4_mul, f32x4_splat};
+
+const PART_LEN: usize = 128;
+const FFT_LEN: usize = 256;
+const FREQ_BINS: usize = FFT_LEN / 2 + 1; // 129 Hermitian bins
+const TAIL_PARTS: usize = (BODY_IR_LEN / PART_LEN) - 1; // 31 tail partitions for 4096-tap (85.3ms) IR
+const FDN_BUF_LEN: usize = 2560; // holds up to 53ms @ 48 kHz per Hadamard FDN studio room line
+
+/// Zero-latency, block-size-invariant 2048-sample (42.7 ms @ 48 kHz) stereo acoustic guitar Body IR
+/// convolver with real-time parametric body tone controls (`air_resonance`, `body_size`,
+/// `body_brightness`, `mic_blend`, `stereo_width`, `body_mix`).
+///
+/// Architecture:
+/// - Partition 0 (taps 0..128): direct time-domain dot product over a doubled contiguous ring
+///   buffer using WASM `simd128` `f32x4` (32 SIMD FMAs per sample per channel) -> 0 samples latency.
+/// - Partitions 1..16 (taps 128..2048): 256-point radix-2 FFT overlap-save partitioned convolution
+///   triggered once every 128 input samples -> bit-identical output for ANY host block size.
+#[derive(Clone)]
+pub struct BodyConvolver {
+    sample_rate: f32,
+    loaded_profile_id: u32,
+    loaded_sr: f32,
+
+    // Precomputed 256-point FFT half-length twiddle factors
+    tw_cos: [f32; PART_LEN],
+    tw_sin: [f32; PART_LEN],
+    twiddles_ready: bool,
+
+    // Partition 0 time-reversed taps for contiguous SIMD dot product
+    h0_rev_l: [f32; PART_LEN],
+    h0_rev_r: [f32; PART_LEN],
+
+    // Tail partitions (1..16) frequency-domain IR spectra (15 x 129 complex bins)
+    ir_re_l: [[f32; FREQ_BINS]; TAIL_PARTS],
+    ir_im_l: [[f32; FREQ_BINS]; TAIL_PARTS],
+    ir_re_r: [[f32; FREQ_BINS]; TAIL_PARTS],
+    ir_im_r: [[f32; FREQ_BINS]; TAIL_PARTS],
+
+    // Doubled 128-sample input ring buffer for zero-wrap Partition 0 dot product
+    hist: [f32; FFT_LEN],
+    hist_w: usize,
+
+    // Overlap-save input staging & frequency delay line (15 x 129 complex bins)
+    prev_in: [f32; PART_LEN],
+    curr_in: [f32; PART_LEN],
+    block_pos: usize,
+    fdl_re: [[f32; FREQ_BINS]; TAIL_PARTS],
+    fdl_im: [[f32; FREQ_BINS]; TAIL_PARTS],
+    fdl_head: usize,
+
+    // Precomputed tail output for the current 128-sample span
+    tail_l: [f32; PART_LEN],
+    tail_r: [f32; PART_LEN],
+
+    // Wooden body-tap lowpass shaper (~400 Hz)
+    tap_lpf_state: f32,
+    tap_lpf_a: f32,
+
+    // Real-time parametric Helmholtz A0 peaking trim biquad (L/R)
+    air_b0: f32,
+    air_b1: f32,
+    air_b2: f32,
+    air_a1: f32,
+    air_a2: f32,
+    air_x1_l: f32,
+    air_x2_l: f32,
+    air_y1_l: f32,
+    air_y2_l: f32,
+    air_x1_r: f32,
+    air_x2_r: f32,
+    air_y1_r: f32,
+    air_y2_r: f32,
+
+    // Real-time high-shelf brightness tilt state (L/R)
+    shelf_a: f32,
+    shelf_gain: f32,
+    shelf_lp_l: f32,
+    shelf_lp_r: f32,
+
+    // Cached gains & blend parameters
+    body_drive_gain: f32,
+    direct_feed_gain: f32,
+    body_mix: f32,
+    stereo_width: f32,
+    mic_blend: f32,
+
+    // Output DC blockers (L/R)
+    dc_x1_l: f32,
+    dc_y1_l: f32,
+    dc_x1_r: f32,
+    dc_y1_r: f32,
+
+    // 4-channel Hadamard FDN warm wooden studio room (external condenser mic ambience, RT60 ~0.44s)
+    fdn_buf: [[f32; FDN_BUF_LEN]; 4],
+    fdn_idx: [usize; 4],
+    fdn_len: [usize; 4],
+    fdn_gain: [f32; 4],
+    fdn_lp: [f32; 4],
+    fdn_lp_a: f32,
+    fdn_hp_l: f32,
+    fdn_hp_r: f32,
+    fdn_hp_a: f32,
+
+    // Running acoustic energy estimate for auto-sleep / metrics
+    out_energy: f32,
+}
+
+impl BodyConvolver {
+    pub const fn new() -> Self {
+        Self {
+            sample_rate: 48_000.0,
+            loaded_profile_id: 0,
+            loaded_sr: 0.0,
+            tw_cos: [0.0; PART_LEN],
+            tw_sin: [0.0; PART_LEN],
+            twiddles_ready: false,
+            h0_rev_l: [0.0; PART_LEN],
+            h0_rev_r: [0.0; PART_LEN],
+            ir_re_l: [[0.0; FREQ_BINS]; TAIL_PARTS],
+            ir_im_l: [[0.0; FREQ_BINS]; TAIL_PARTS],
+            ir_re_r: [[0.0; FREQ_BINS]; TAIL_PARTS],
+            ir_im_r: [[0.0; FREQ_BINS]; TAIL_PARTS],
+            hist: [0.0; FFT_LEN],
+            hist_w: 0,
+            prev_in: [0.0; PART_LEN],
+            curr_in: [0.0; PART_LEN],
+            block_pos: 0,
+            fdl_re: [[0.0; FREQ_BINS]; TAIL_PARTS],
+            fdl_im: [[0.0; FREQ_BINS]; TAIL_PARTS],
+            fdl_head: 0,
+            tail_l: [0.0; PART_LEN],
+            tail_r: [0.0; PART_LEN],
+            tap_lpf_state: 0.0,
+            tap_lpf_a: 0.94,
+            air_b0: 1.0,
+            air_b1: 0.0,
+            air_b2: 0.0,
+            air_a1: 0.0,
+            air_a2: 0.0,
+            air_x1_l: 0.0,
+            air_x2_l: 0.0,
+            air_y1_l: 0.0,
+            air_y2_l: 0.0,
+            air_x1_r: 0.0,
+            air_x2_r: 0.0,
+            air_y1_r: 0.0,
+            air_y2_r: 0.0,
+            shelf_a: 0.72,
+            shelf_gain: 0.0,
+            shelf_lp_l: 0.0,
+            shelf_lp_r: 0.0,
+            body_drive_gain: 0.90,
+            direct_feed_gain: 0.22,
+            body_mix: 0.84,
+            stereo_width: 0.62,
+            mic_blend: 0.54,
+            dc_x1_l: 0.0,
+            dc_y1_l: 0.0,
+            dc_x1_r: 0.0,
+            dc_y1_r: 0.0,
+            fdn_buf: [[0.0; FDN_BUF_LEN]; 4],
+            fdn_idx: [0; 4],
+            fdn_len: [887, 1223, 1607, 2081],
+            fdn_gain: [0.74, 0.67, 0.59, 0.50],
+            fdn_lp: [0.0; 4],
+            fdn_lp_a: 0.62,
+            fdn_hp_l: 0.0,
+            fdn_hp_r: 0.0,
+            fdn_hp_a: 0.98,
+            out_energy: 0.0,
+        }
+    }
+
+    pub fn reset(&mut self) {
+        self.hist = [0.0; FFT_LEN];
+        self.hist_w = 0;
+        self.prev_in = [0.0; PART_LEN];
+        self.curr_in = [0.0; PART_LEN];
+        self.block_pos = 0;
+        self.fdl_re = [[0.0; FREQ_BINS]; TAIL_PARTS];
+        self.fdl_im = [[0.0; FREQ_BINS]; TAIL_PARTS];
+        self.fdl_head = 0;
+        self.tail_l = [0.0; PART_LEN];
+        self.tail_r = [0.0; PART_LEN];
+        self.tap_lpf_state = 0.0;
+        self.air_x1_l = 0.0;
+        self.air_x2_l = 0.0;
+        self.air_y1_l = 0.0;
+        self.air_y2_l = 0.0;
+        self.air_x1_r = 0.0;
+        self.air_x2_r = 0.0;
+        self.air_y1_r = 0.0;
+        self.air_y2_r = 0.0;
+        self.shelf_lp_l = 0.0;
+        self.shelf_lp_r = 0.0;
+        self.dc_x1_l = 0.0;
+        self.dc_y1_l = 0.0;
+        self.dc_x1_r = 0.0;
+        self.dc_y1_r = 0.0;
+        self.fdn_buf = [[0.0; FDN_BUF_LEN]; 4];
+        self.fdn_idx = [0; 4];
+        self.fdn_lp = [0.0; 4];
+        self.fdn_hp_l = 0.0;
+        self.fdn_hp_r = 0.0;
+        self.out_energy = 0.0;
+    }
+
+    fn ensure_twiddles(&mut self) {
+        if self.twiddles_ready {
+            return;
+        }
+        for k in 0..PART_LEN {
+            let angle = -TWO_PI * (k as f32) / (FFT_LEN as f32);
+            self.tw_cos[k] = cos_f32(angle);
+            self.tw_sin[k] = sin_f32(angle);
+        }
+        self.twiddles_ready = true;
+    }
+
+    /// In-place 256-point radix-2 Cooley-Tukey FFT using precomputed twiddle factors.
+    #[inline]
+    fn fft256(&self, re: &mut [f32; FFT_LEN], im: &mut [f32; FFT_LEN], inverse: bool) {
+        // Bit-reversal permutation
+        let mut j = 0usize;
+        for i in 1..FFT_LEN {
+            let mut bit = FFT_LEN >> 1;
+            while (j & bit) != 0 {
+                j ^= bit;
+                bit >>= 1;
+            }
+            j ^= bit;
+            if i < j {
+                re.swap(i, j);
+                im.swap(i, j);
+            }
+        }
+
+        let mut len = 2usize;
+        let mut step = PART_LEN; // FFT_LEN / 2
+        while len <= FFT_LEN {
+            let half = len >> 1;
+            let mut i = 0usize;
+            while i < FFT_LEN {
+                let mut tw_idx = 0usize;
+                for k in 0..half {
+                    let wr = self.tw_cos[tw_idx];
+                    let wi = if inverse {
+                        -self.tw_sin[tw_idx]
+                    } else {
+                        self.tw_sin[tw_idx]
+                    };
+                    let idx1 = i + k;
+                    let idx2 = idx1 + half;
+                    let vr = re[idx2] * wr - im[idx2] * wi;
+                    let vi = re[idx2] * wi + im[idx2] * wr;
+                    re[idx2] = re[idx1] - vr;
+                    im[idx2] = im[idx1] - vi;
+                    re[idx1] += vr;
+                    im[idx1] += vi;
+                    tw_idx += step;
+                }
+                i += len;
+            }
+            len <<= 1;
+            step >>= 1;
+        }
+
+        if inverse {
+            let inv_n = 1.0f32 / (FFT_LEN as f32);
+            for i in 0..FFT_LEN {
+                re[i] *= inv_n;
+                im[i] *= inv_n;
+            }
+        }
+    }
+
+    /// Load & partition a 48 kHz `BodyIrData` (resampling cleanly if host sample rate != 48 kHz).
+    pub fn load_ir(&mut self, profile_id: u32, ir: &BodyIrData, sample_rate: f32) {
+        let sr = clamp(sample_rate, 8_000.0, 192_000.0);
+        if self.loaded_profile_id == profile_id && (self.loaded_sr - sr).abs() < 1.0 && self.twiddles_ready {
+            return;
+        }
+        self.ensure_twiddles();
+        self.loaded_profile_id = profile_id;
+        self.loaded_sr = sr;
+
+        let ratio = 48_000.0 / sr;
+        let gain_corr = ratio.min(1.5); // preserve passband energy when resampled
+        let scale = ir.scale * gain_corr;
+
+        let sample_at = |src: &[i16; BODY_IR_LEN], n: usize| -> f32 {
+            let pos = (n as f32) * ratio;
+            let idx = pos as usize;
+            if idx >= BODY_IR_LEN {
+                return 0.0;
+            }
+            let frac = pos - (idx as f32);
+            let s0 = src[idx] as f32;
+            let s1 = if idx + 1 < BODY_IR_LEN {
+                src[idx + 1] as f32
+            } else {
+                0.0
+            };
+            (s0 + (s1 - s0) * frac) * scale
+        };
+
+        // Partition 0 (time-reversed for contiguous dot product)
+        for k in 0..PART_LEN {
+            self.h0_rev_l[PART_LEN - 1 - k] = sample_at(&ir.left, k);
+            self.h0_rev_r[PART_LEN - 1 - k] = sample_at(&ir.right, k);
+        }
+
+        // Tail partitions 1..16 -> zero-padded 256-point FFT
+        let mut re = [0.0f32; FFT_LEN];
+        let mut im = [0.0f32; FFT_LEN];
+        for p in 0..TAIL_PARTS {
+            let base = (p + 1) * PART_LEN;
+            // Left channel partition
+            for k in 0..PART_LEN {
+                re[k] = sample_at(&ir.left, base + k);
+                im[k] = 0.0;
+            }
+            for k in PART_LEN..FFT_LEN {
+                re[k] = 0.0;
+                im[k] = 0.0;
+            }
+            self.fft256(&mut re, &mut im, false);
+            for b in 0..FREQ_BINS {
+                self.ir_re_l[p][b] = re[b];
+                self.ir_im_l[p][b] = im[b];
+            }
+
+            // Right channel partition
+            for k in 0..PART_LEN {
+                re[k] = sample_at(&ir.right, base + k);
+                im[k] = 0.0;
+            }
+            for k in PART_LEN..FFT_LEN {
+                re[k] = 0.0;
+                im[k] = 0.0;
+            }
+            self.fft256(&mut re, &mut im, false);
+            for b in 0..FREQ_BINS {
+                self.ir_re_r[p][b] = re[b];
+                self.ir_im_r[p][b] = im[b];
+            }
+        }
+    }
+
+    pub fn configure(
+        &mut self,
+        sample_rate: f32,
+        profile_id: u32,
+        ir: &BodyIrData,
+        bridge: &BridgeProfile,
+        body_size: f32,
+        body_mix: f32,
+        air_resonance: f32,
+        body_brightness: f32,
+        stereo_width: f32,
+        mic_blend: f32,
+    ) {
+        self.sample_rate = clamp(sample_rate, 8_000.0, 192_000.0);
+        self.load_ir(profile_id, ir, self.sample_rate);
+
+        self.body_drive_gain = bridge.body_drive_gain;
+        self.direct_feed_gain = bridge.direct_feed_gain * 0.55; // Subtle tactile saddle attack only; IR carries main wood body
+        self.body_mix = clamp(body_mix, 0.0, 1.0);
+        self.stereo_width = clamp(stereo_width, 0.0, 1.0);
+        self.mic_blend = clamp(mic_blend, 0.0, 1.0);
+
+        // Warm wooden palm/body thump shaper (~390 Hz)
+        self.tap_lpf_a = one_pole_coeff(390.0, self.sample_rate);
+
+        // Parametric Helmholtz A0 air-cavity trim biquad (Audio EQ Cookbook peaking EQ)
+        // Shifts frequency with body_size (0.0 -> 114 Hz small body, 1.0 -> 88 Hz jumbo)
+        // and trims +/- 4.2 dB with air_resonance around 0.54 neutral.
+        let air_freq = clamp(100.0 * (1.0 + (0.55 - clamp(body_size, 0.0, 1.0)) * 0.28), 65.0, 160.0);
+        let air_db = (clamp(air_resonance, 0.0, 1.0) - 0.52) * 8.4;
+        let a_lin = exp_f32(air_db * (0.057564627)); // 10^(dB/40) = exp(dB * ln(10)/40)
+        let w0 = TWO_PI * air_freq / self.sample_rate;
+        let cos_w0 = cos_f32(w0);
+        let alpha = sin_f32(w0) / (2.0 * 3.2);
+        let b0 = 1.0 + alpha * a_lin;
+        let b1 = -2.0 * cos_w0;
+        let b2 = 1.0 - alpha * a_lin;
+        let a0 = 1.0 + alpha / a_lin;
+        let a1 = -2.0 * cos_w0;
+        let a2 = 1.0 - alpha / a_lin;
+        let inv_a0 = 1.0 / a0;
+        self.air_b0 = b0 * inv_a0;
+        self.air_b1 = b1 * inv_a0;
+        self.air_b2 = b2 * inv_a0;
+        self.air_a1 = a1 * inv_a0;
+        self.air_a2 = a2 * inv_a0;
+
+        // Smooth high-shelf tilt around 2.1 kHz driven by body_brightness (0.62 neutral)
+        self.shelf_a = one_pole_coeff(2100.0, self.sample_rate);
+        self.shelf_gain = (clamp(body_brightness, 0.0, 1.0) - 0.60) * 0.72;
+
+        // 4-channel Hadamard FDN wooden studio room (RT60 = 0.44 s, warm 3.7 kHz air damping, 130 Hz HPF)
+        let base_delays: [f32; 4] = [0.01848, 0.02548, 0.03348, 0.04335];
+        for k in 0..4 {
+            let d = ((base_delays[k] * self.sample_rate) as usize).clamp(64, FDN_BUF_LEN - 2);
+            self.fdn_len[k] = d;
+            if self.fdn_idx[k] >= d {
+                self.fdn_idx[k] = 0;
+            }
+            // Exact per-loop gain for RT60 = 0.44 s: exp(-6.907755 * d / (0.44 * sr))
+            self.fdn_gain[k] = clamp(exp_f32(-6.907755 * (d as f32) / (0.44 * self.sample_rate)), 0.15, 0.85);
+        }
+        self.fdn_lp_a = one_pole_coeff(3700.0, self.sample_rate);
+        self.fdn_hp_a = one_pole_coeff(135.0, self.sample_rate);
+    }
+
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    #[inline]
+    fn dot128_stereo(&self, start: usize) -> (f32, f32) {
+        let mut acc_l = f32x4_splat(0.0);
+        let mut acc_r = f32x4_splat(0.0);
+        let mut i = 0usize;
+        while i < PART_LEN {
+            let s = start + i;
+            let vx = f32x4(self.hist[s], self.hist[s + 1], self.hist[s + 2], self.hist[s + 3]);
+            let vl = f32x4(
+                self.h0_rev_l[i],
+                self.h0_rev_l[i + 1],
+                self.h0_rev_l[i + 2],
+                self.h0_rev_l[i + 3],
+            );
+            let vr = f32x4(
+                self.h0_rev_r[i],
+                self.h0_rev_r[i + 1],
+                self.h0_rev_r[i + 2],
+                self.h0_rev_r[i + 3],
+            );
+            acc_l = f32x4_add(acc_l, f32x4_mul(vx, vl));
+            acc_r = f32x4_add(acc_r, f32x4_mul(vx, vr));
+            i += 4;
+        }
+        let sl = f32x4_extract_lane::<0>(acc_l)
+            + f32x4_extract_lane::<1>(acc_l)
+            + f32x4_extract_lane::<2>(acc_l)
+            + f32x4_extract_lane::<3>(acc_l);
+        let sr = f32x4_extract_lane::<0>(acc_r)
+            + f32x4_extract_lane::<1>(acc_r)
+            + f32x4_extract_lane::<2>(acc_r)
+            + f32x4_extract_lane::<3>(acc_r);
+        (sl, sr)
+    }
+
+    #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+    #[inline]
+    fn dot128_stereo(&self, start: usize) -> (f32, f32) {
+        let mut sl = 0.0f32;
+        let mut sr = 0.0f32;
+        for i in 0..PART_LEN {
+            let x = self.hist[start + i];
+            sl += x * self.h0_rev_l[i];
+            sr += x * self.h0_rev_r[i];
+        }
+        (sl, sr)
+    }
+
+    /// Compute the next 128 samples of tail convolution (taps 128..2048) via 256-pt overlap-save FFT.
+    fn compute_tail_block(&mut self) {
+        let mut re = [0.0f32; FFT_LEN];
+        let mut im = [0.0f32; FFT_LEN];
+        for i in 0..PART_LEN {
+            re[i] = self.prev_in[i];
+            re[PART_LEN + i] = self.curr_in[i];
+        }
+        self.fft256(&mut re, &mut im, false);
+
+        // Push current block spectrum into frequency delay line
+        let head = self.fdl_head;
+        for b in 0..FREQ_BINS {
+            self.fdl_re[head][b] = re[b];
+            self.fdl_im[head][b] = im[b];
+        }
+
+        // Complex MAC across all 15 tail partitions (p = 0..15 corresponds to taps (p+1)*128 .. (p+2)*128)
+        let mut acc_re_l = [0.0f32; FREQ_BINS];
+        let mut acc_im_l = [0.0f32; FREQ_BINS];
+        let mut acc_re_r = [0.0f32; FREQ_BINS];
+        let mut acc_im_r = [0.0f32; FREQ_BINS];
+
+        for p in 0..TAIL_PARTS {
+            let fdl_idx = if head >= p {
+                head - p
+            } else {
+                head + TAIL_PARTS - p
+            };
+            let x_re = &self.fdl_re[fdl_idx];
+            let x_im = &self.fdl_im[fdl_idx];
+            let hl_re = &self.ir_re_l[p];
+            let hl_im = &self.ir_im_l[p];
+            let hr_re = &self.ir_re_r[p];
+            let hr_im = &self.ir_im_r[p];
+
+            for b in 0..FREQ_BINS {
+                let xr = x_re[b];
+                let xi = x_im[b];
+                acc_re_l[b] += xr * hl_re[b] - xi * hl_im[b];
+                acc_im_l[b] += xr * hl_im[b] + xi * hl_re[b];
+                acc_re_r[b] += xr * hr_re[b] - xi * hr_im[b];
+                acc_im_r[b] += xr * hr_im[b] + xi * hr_re[b];
+            }
+        }
+
+        // Reconstruct Hermitian symmetry and IFFT Left tail
+        re[0] = acc_re_l[0];
+        im[0] = 0.0;
+        re[PART_LEN] = acc_re_l[PART_LEN];
+        im[PART_LEN] = 0.0;
+        for b in 1..PART_LEN {
+            re[b] = acc_re_l[b];
+            im[b] = acc_im_l[b];
+            re[FFT_LEN - b] = acc_re_l[b];
+            im[FFT_LEN - b] = -acc_im_l[b];
+        }
+        self.fft256(&mut re, &mut im, true);
+        for i in 0..PART_LEN {
+            self.tail_l[i] = sanitize(re[PART_LEN + i]);
+        }
+
+        // Reconstruct Hermitian symmetry and IFFT Right tail
+        re[0] = acc_re_r[0];
+        im[0] = 0.0;
+        re[PART_LEN] = acc_re_r[PART_LEN];
+        im[PART_LEN] = 0.0;
+        for b in 1..PART_LEN {
+            re[b] = acc_re_r[b];
+            im[b] = acc_im_r[b];
+            re[FFT_LEN - b] = acc_re_r[b];
+            im[FFT_LEN - b] = -acc_im_r[b];
+        }
+        self.fft256(&mut re, &mut im, true);
+        for i in 0..PART_LEN {
+            self.tail_r[i] = sanitize(re[PART_LEN + i]);
+        }
+
+        // Advance overlap-save window & FDL head
+        self.prev_in = self.curr_in;
+        self.fdl_head = if head + 1 >= TAIL_PARTS { 0 } else { head + 1 };
+    }
+
+    /// Raw stereo 2048-sample convolution of a single input sample (used internally and in unit tests).
+    #[inline]
+    pub(crate) fn convolve_raw(&mut self, x: f32) -> (f32, f32) {
+        let x_clean = sanitize(x);
+        // Write into doubled ring buffer so `&hist[w+1 .. w+129]` holds x[n-127 ..= n] contiguously
+        let w = self.hist_w;
+        self.hist[w] = x_clean;
+        self.hist[w + PART_LEN] = x_clean;
+
+        let (p0_l, p0_r) = self.dot128_stereo(w + 1);
+        let y_l = p0_l + self.tail_l[self.block_pos];
+        let y_r = p0_r + self.tail_r[self.block_pos];
+
+        self.hist_w = (w + 1) & (PART_LEN - 1);
+        self.curr_in[self.block_pos] = x_clean;
+        self.block_pos += 1;
+        if self.block_pos == PART_LEN {
+            self.compute_tail_block();
+            self.block_pos = 0;
+        }
+        (y_l, y_r)
+    }
+
+    #[inline]
+    pub fn process_sample(&mut self, bridge_force: f32, body_tap: f32) -> (f32, f32) {
+        let bf = sanitize(bridge_force);
+        self.tap_lpf_state =
+            (1.0 - self.tap_lpf_a) * sanitize(body_tap) + self.tap_lpf_a * self.tap_lpf_state;
+        let drive = bf * self.body_drive_gain + self.tap_lpf_state * 1.65;
+
+        let (ir_l, ir_r) = self.convolve_raw(drive);
+
+        // Dual-mic blend (L = warmer lower-bout/soundhole mic, R = crisper 12th-fret mic)
+        // At mic_blend = 0.5 -> balanced stereo pair; 0.0 -> warmer soundhole focus; 1.0 -> crisper 12F focus
+        let mb = self.mic_blend;
+        let hole_w = 1.15 - 0.35 * mb;
+        let neck_w = 0.80 + 0.35 * mb;
+        let mic_l = ir_l * hole_w;
+        let mic_r = ir_r * neck_w;
+
+        // Stereo width via M/S processing
+        let mid = 0.5 * (mic_l + mic_r);
+        let side = 0.5 * (mic_l - mic_r) * (0.20 + 1.25 * self.stereo_width);
+        let body_l = mid + side;
+        let body_r = mid - side;
+
+        // Blend subtle tactile direct saddle feed with full acoustic body IR
+        let direct = bf * self.direct_feed_gain;
+        let mix = self.body_mix;
+        let mut out_l = direct * (1.0 - mix * 0.65) + body_l * mix;
+        let mut out_r = direct * (1.0 - mix * 0.65) + body_r * mix;
+
+        // Parametric Helmholtz A0 peaking trim (L/R)
+        let al = self.air_b0 * out_l + self.air_b1 * self.air_x1_l + self.air_b2 * self.air_x2_l
+            - self.air_a1 * self.air_y1_l
+            - self.air_a2 * self.air_y2_l;
+        self.air_x2_l = self.air_x1_l;
+        self.air_x1_l = out_l;
+        self.air_y2_l = self.air_y1_l;
+        self.air_y1_l = sanitize(al);
+        out_l = self.air_y1_l;
+
+        let ar = self.air_b0 * out_r + self.air_b1 * self.air_x1_r + self.air_b2 * self.air_x2_r
+            - self.air_a1 * self.air_y1_r
+            - self.air_a2 * self.air_y2_r;
+        self.air_x2_r = self.air_x1_r;
+        self.air_x1_r = out_r;
+        self.air_y2_r = self.air_y1_r;
+        self.air_y1_r = sanitize(ar);
+        out_r = self.air_y1_r;
+
+        // Smooth high-shelf brightness trim
+        self.shelf_lp_l = (1.0 - self.shelf_a) * out_l + self.shelf_a * self.shelf_lp_l;
+        self.shelf_lp_r = (1.0 - self.shelf_a) * out_r + self.shelf_a * self.shelf_lp_r;
+        out_l += (out_l - self.shelf_lp_l) * self.shelf_gain;
+        out_r += (out_r - self.shelf_lp_r) * self.shelf_gain;
+
+        // 4-channel Hadamard FDN warm wooden studio room (subtle external condenser mic air)
+        self.fdn_hp_l = (1.0 - self.fdn_hp_a) * out_l + self.fdn_hp_a * self.fdn_hp_l;
+        self.fdn_hp_r = (1.0 - self.fdn_hp_a) * out_r + self.fdn_hp_a * self.fdn_hp_r;
+        let in_l = out_l - self.fdn_hp_l;
+        let in_r = out_r - self.fdn_hp_r;
+
+        let mut y = [0.0f32; 4];
+        for k in 0..4 {
+            let raw = self.fdn_buf[k][self.fdn_idx[k]];
+            self.fdn_lp[k] = sanitize((1.0 - self.fdn_lp_a) * raw + self.fdn_lp_a * self.fdn_lp[k]);
+            y[k] = self.fdn_lp[k] * self.fdn_gain[k];
+        }
+        // Orthogonal 4x4 Hadamard feedback mix
+        let m0 = 0.5 * (y[0] + y[1] + y[2] + y[3]);
+        let m1 = 0.5 * (y[0] - y[1] + y[2] - y[3]);
+        let m2 = 0.5 * (y[0] + y[1] - y[2] - y[3]);
+        let m3 = 0.5 * (y[0] - y[1] - y[2] + y[3]);
+        let feeds = [
+            m0 + in_l * 0.52,
+            m1 + in_r * 0.52,
+            m2 - in_l * 0.48,
+            m3 + in_r * 0.48,
+        ];
+        for k in 0..4 {
+            let idx = self.fdn_idx[k];
+            self.fdn_buf[k][idx] = sanitize(feeds[k]);
+            self.fdn_idx[k] = if idx + 1 >= self.fdn_len[k] { 0 } else { idx + 1 };
+        }
+        let room_l = 0.5 * (y[0] - y[1] + y[2] - y[3]);
+        let room_r = 0.5 * (y[0] + y[1] - y[2] - y[3]);
+        let room_wet = 0.135 * self.body_mix * (0.45 + 0.55 * self.stereo_width);
+        out_l += room_l * room_wet;
+        out_r += room_r * room_wet;
+
+        // First-order DC blocker (~18 Hz @ 48 kHz)
+        let dc_r = 0.9975;
+        let yl = out_l - self.dc_x1_l + dc_r * self.dc_y1_l;
+        self.dc_x1_l = out_l;
+        self.dc_y1_l = sanitize(yl);
+
+        let yr = out_r - self.dc_x1_r + dc_r * self.dc_y1_r;
+        self.dc_x1_r = out_r;
+        self.dc_y1_r = sanitize(yr);
+
+        self.out_energy =
+            self.out_energy * 0.992 + 0.008 * (self.dc_y1_l * self.dc_y1_l + self.dc_y1_r * self.dc_y1_r);
+
+        (self.dc_y1_l, self.dc_y1_r)
+    }
+
+    pub fn energy(&self) -> f32 {
+        self.out_energy
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::generated_body_irs::BODY_IR_STEEL_DREADNOUGHT;
+    use crate::math::abs_f32;
+
+    #[test]
+    fn test_convolver_exact_impulse_response_match() {
+        let mut conv = BodyConvolver::new();
+        conv.load_ir(1, &BODY_IR_STEEL_DREADNOUGHT, 48_000.0);
+
+        let mut max_err = 0.0f32;
+        for n in 0..(BODY_IR_LEN + 256) {
+            let x = if n == 0 { 1.0 } else { 0.0 };
+            let (yl, yr) = conv.convolve_raw(x);
+            let exp_l = if n < BODY_IR_LEN {
+                BODY_IR_STEEL_DREADNOUGHT.left[n] as f32 * BODY_IR_STEEL_DREADNOUGHT.scale
+            } else {
+                0.0
+            };
+            let exp_r = if n < BODY_IR_LEN {
+                BODY_IR_STEEL_DREADNOUGHT.right[n] as f32 * BODY_IR_STEEL_DREADNOUGHT.scale
+            } else {
+                0.0
+            };
+            max_err = max_err.max(abs_f32(yl - exp_l)).max(abs_f32(yr - exp_r));
+        }
+        assert!(
+            max_err < 1e-4,
+            "partitioned FFT convolver impulse mismatch: max_err={}",
+            max_err
+        );
+    }
+
+    #[test]
+    fn test_convolver_matches_direct_convolution_on_arbitrary_signal() {
+        let mut conv = BodyConvolver::new();
+        conv.load_ir(1, &BODY_IR_STEEL_DREADNOUGHT, 48_000.0);
+
+        let mut signal = [0.0f32; 600];
+        for i in 0..signal.len() {
+            signal[i] = sin_f32(i as f32 * 0.13) * 0.5 + cos_f32(i as f32 * 0.41) * 0.3;
+        }
+
+        let mut max_err = 0.0f32;
+        for n in 0..signal.len() {
+            let (yl, yr) = conv.convolve_raw(signal[n]);
+            let mut ref_l = 0.0f32;
+            let mut ref_r = 0.0f32;
+            let taps = (n + 1).min(BODY_IR_LEN);
+            for k in 0..taps {
+                ref_l += signal[n - k]
+                    * (BODY_IR_STEEL_DREADNOUGHT.left[k] as f32 * BODY_IR_STEEL_DREADNOUGHT.scale);
+                ref_r += signal[n - k]
+                    * (BODY_IR_STEEL_DREADNOUGHT.right[k] as f32 * BODY_IR_STEEL_DREADNOUGHT.scale);
+            }
+            max_err = max_err.max(abs_f32(yl - ref_l)).max(abs_f32(yr - ref_r));
+        }
+        assert!(
+            max_err < 1e-3,
+            "partitioned FFT convolver signal mismatch: max_err={}",
+            max_err
+        );
+    }
+}

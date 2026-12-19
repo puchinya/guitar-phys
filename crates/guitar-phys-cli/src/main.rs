@@ -1,0 +1,589 @@
+mod song_guitardsl;
+
+use std::fs::{self, File};
+use std::io::{BufWriter, Write};
+use std::path::Path;
+
+use guitar_phys_core::generated_profiles::{
+    PROFILE_STEEL_BRIGHT_PICK, PROFILE_STEEL_DREADNOUGHT, PROFILE_STEEL_FINGERSTYLE,
+};
+use guitar_phys_core::profile::GuitarProfile;
+use guitar_phys_core::string_wg::{Articulation, PickDirection};
+use guitar_phys_core::{GuitarEngine, GuitarEvent, GuitarParamId};
+
+pub(crate) const SAMPLE_RATE: f32 = 48_000.0;
+const BLOCK_SIZE: usize = 128;
+
+// Standard tuning open MIDI: index 0 = string 1 (E4) .. index 5 = string 6 (E2)
+pub(crate) const OPEN_STD: [f32; 6] = [64.0, 59.0, 55.0, 50.0, 45.0, 40.0];
+
+struct ScheduledEvent {
+    sample: usize,
+    event: GuitarEvent,
+}
+
+pub(crate) struct Timeline {
+    events: Vec<ScheduledEvent>,
+    next_id: u64,
+    active_ids: [Option<u64>; 6],
+    active_frets: [Option<i32>; 6],
+}
+
+impl Timeline {
+    pub(crate) fn new() -> Self {
+        Self {
+            events: Vec::new(),
+            next_id: 1,
+            active_ids: [None; 6],
+            active_frets: [None; 6],
+        }
+    }
+
+    pub(crate) fn alloc_id(&mut self) -> u64 {
+        let id = self.next_id;
+        self.next_id += 1;
+        id
+    }
+
+    fn sec_to_sample(sec: f32) -> usize {
+        (sec.max(0.0) * SAMPLE_RATE).round() as usize
+    }
+
+    pub(crate) fn push_sec(&mut self, sec: f32, event: GuitarEvent) {
+        self.events.push(ScheduledEvent {
+            sample: Self::sec_to_sample(sec),
+            event,
+        });
+    }
+
+    /// Trigger one physical string note `(string 1..=6, fret 0..=24)`.
+    pub(crate) fn note(
+        &mut self,
+        start_sec: f32,
+        dur_sec: Option<f32>,
+        string: u8,
+        fret: i32,
+        vel: f32,
+        art: Articulation,
+        dir: PickDirection,
+    ) -> u64 {
+        let id = self.alloc_id();
+        let pitch = OPEN_STD[(string - 1) as usize] + (fret as f32);
+        self.push_sec(
+            start_sec,
+            GuitarEvent::NoteOn {
+                event_id: id,
+                pitch_semitones: pitch,
+                velocity: vel,
+                articulation: art,
+                string: Some(string),
+                fret: Some(fret),
+                pick_direction: dir,
+                harmonic_node: 0,
+            },
+        );
+        if let Some(d) = dur_sec {
+            self.push_sec(
+                start_sec + d,
+                GuitarEvent::NoteOff {
+                    event_id: id,
+                    release_velocity: 0.4,
+                },
+            );
+        }
+        id
+    }
+
+    /// Strum a 6-string voicing `[s6, s5, s4, s3, s2, s1]` (`None` = muted string).
+    /// Mutes previously ringing strings that become `'x'` or change fret on chord changes,
+    /// and targets top 4 treble strings on upstrokes like a real acoustic guitarist.
+    pub(crate) fn strum(
+        &mut self,
+        start_sec: f32,
+        voicing_s6_to_s1: [Option<i32>; 6],
+        down: bool,
+        vel: f32,
+        spread_ms: f32,
+        art: Articulation,
+    ) {
+        if voicing_s6_to_s1 != self.active_frets {
+            let release_t = (start_sec - 0.014).max(0.0);
+            for idx in 0..6 {
+                if let Some(old_id) = self.active_ids[idx] {
+                    if voicing_s6_to_s1[idx].is_none() || voicing_s6_to_s1[idx] != self.active_frets[idx] {
+                        self.push_sec(
+                            release_t,
+                            GuitarEvent::NoteOff {
+                                event_id: old_id,
+                                release_velocity: 0.45,
+                            },
+                        );
+                        self.active_ids[idx] = None;
+                    }
+                }
+            }
+            self.active_frets = voicing_s6_to_s1;
+        }
+
+        let order: [usize; 6] = if down {
+            [0, 1, 2, 3, 4, 5] // s6 -> s1
+        } else {
+            [5, 4, 3, 2, 1, 0] // s1 -> s6
+        };
+        let max_strings = if !down && art != Articulation::Brush { 4 } else { 6 };
+        let mut step = 0usize;
+        for &idx in &order {
+            if step >= max_strings {
+                break;
+            }
+            let string_num = (6 - idx) as u8;
+            if let Some(fret) = voicing_s6_to_s1[idx] {
+                let dt = (step as f32) * spread_ms * 0.001;
+                // Natural velocity shaping: up-strokes emphasize treble strings
+                let string_vel_weight = if down {
+                    1.0 - 0.035 * (step as f32)
+                } else {
+                    0.96 - 0.11 * (step as f32)
+                };
+                let dir = if down {
+                    PickDirection::Down
+                } else {
+                    PickDirection::Up
+                };
+                let id = self.note(
+                    start_sec + dt,
+                    None,
+                    string_num,
+                    fret,
+                    (vel * string_vel_weight).clamp(0.15, 1.0),
+                    art,
+                    dir,
+                );
+                self.active_ids[idx] = Some(id);
+                step += 1;
+            }
+        }
+    }
+
+    pub(crate) fn damper(&mut self, sec: f32) {
+        self.push_sec(sec, GuitarEvent::ControllerDamper(1.0));
+        self.push_sec(sec + 0.015, GuitarEvent::ControllerDamper(0.0));
+        self.active_ids = [None; 6];
+    }
+
+    pub(crate) fn render(
+        mut self,
+        profile: &'static GuitarProfile,
+        setup: impl FnOnce(&mut GuitarEngine),
+        total_sec: f32,
+    ) -> (Vec<f32>, Vec<f32>) {
+        self.events.sort_by_key(|e| e.sample);
+        let mut engine = GuitarEngine::new(profile);
+        engine.prepare(SAMPLE_RATE, BLOCK_SIZE);
+        setup(&mut engine);
+
+        let total_samples = Self::sec_to_sample(total_sec);
+        let mut out_l = vec![0.0f32; total_samples];
+        let mut out_r = vec![0.0f32; total_samples];
+
+        let mut ei = 0usize;
+        let mut pos = 0usize;
+        while pos < total_samples {
+            let block_end = (pos + BLOCK_SIZE).min(total_samples);
+            for i in pos..block_end {
+                while ei < self.events.len() && self.events[ei].sample <= i {
+                    engine.handle_event(self.events[ei].event);
+                    ei += 1;
+                }
+                engine.process_block(&mut out_l[i..=i], &mut out_r[i..=i]);
+            }
+            pos = block_end;
+        }
+        (out_l, out_r)
+    }
+}
+
+fn write_wav_stereo_16(path: &Path, l: &[f32], r: &[f32]) -> std::io::Result<()> {
+    let n = l.len().min(r.len());
+    let data_bytes = (n * 4) as u32;
+    let riff_size = 36 + data_bytes;
+    let mut w = BufWriter::new(File::create(path)?);
+    w.write_all(b"RIFF")?;
+    w.write_all(&riff_size.to_le_bytes())?;
+    w.write_all(b"WAVE")?;
+    w.write_all(b"fmt ")?;
+    w.write_all(&16u32.to_le_bytes())?;
+    w.write_all(&1u16.to_le_bytes())?; // PCM
+    w.write_all(&2u16.to_le_bytes())?; // stereo
+    w.write_all(&(SAMPLE_RATE as u32).to_le_bytes())?;
+    w.write_all(&((SAMPLE_RATE as u32) * 4).to_le_bytes())?;
+    w.write_all(&4u16.to_le_bytes())?;
+    w.write_all(&16u16.to_le_bytes())?;
+    w.write_all(b"data")?;
+    w.write_all(&data_bytes.to_le_bytes())?;
+    for i in 0..n {
+        let sl = (l[i].clamp(-1.0, 1.0) * 32767.0).round() as i16;
+        let sr = (r[i].clamp(-1.0, 1.0) * 32767.0).round() as i16;
+        w.write_all(&sl.to_le_bytes())?;
+        w.write_all(&sr.to_le_bytes())?;
+    }
+    w.flush()
+}
+
+pub(crate) fn save_and_report(dir: &Path, name: &str, l: &[f32], r: &[f32]) {
+    let path = dir.join(name);
+    write_wav_stereo_16(&path, l, r).expect("write wav");
+    let mut peak = 0.0f32;
+    let mut sum_sq = 0.0f64;
+    let mut sum_dc = 0.0f64;
+    let mut non_finite = 0usize;
+    for (&a, &b) in l.iter().zip(r.iter()) {
+        if !a.is_finite() || !b.is_finite() {
+            non_finite += 1;
+            continue;
+        }
+        peak = peak.max(a.abs()).max(b.abs());
+        sum_sq += (a as f64) * (a as f64) + (b as f64) * (b as f64);
+        sum_dc += (a as f64) + (b as f64);
+    }
+    let count = (l.len() * 2).max(1) as f64;
+    let rms = (sum_sq / count).sqrt();
+    let rms_db = if rms > 1e-9 { 20.0 * rms.log10() } else { -180.0 };
+    let peak_db = if peak > 1e-9 { 20.0 * (peak as f64).log10() } else { -180.0 };
+    let dc = sum_dc / count;
+    println!(
+        "{:<34} dur={:4.1}s peak={:+6.2} dBFS rms={:+6.2} dBFS dc={:+.5} non_finite={}",
+        name,
+        l.len() as f32 / SAMPLE_RATE,
+        peak_db,
+        rms_db,
+        dc,
+        non_finite
+    );
+}
+
+fn render_01_open_strings_and_scale(out_dir: &Path) {
+    let mut tl = Timeline::new();
+    // 6 open strings ringing together (s6 -> s1)
+    for (i, s) in [6u8, 5, 4, 3, 2, 1].iter().enumerate() {
+        tl.note(
+            0.15 + (i as f32) * 0.55,
+            None,
+            *s,
+            0,
+            0.80,
+            Articulation::LetRing,
+            PickDirection::Down,
+        );
+    }
+    tl.damper(4.2);
+
+    // Velocity progression on D3 (string 4 open): pp -> mp -> mf -> ff
+    for (i, &vel) in [0.25f32, 0.50, 0.75, 0.98].iter().enumerate() {
+        tl.note(
+            4.5 + (i as f32) * 0.65,
+            Some(0.58),
+            4,
+            0,
+            vel,
+            Articulation::Normal,
+            PickDirection::Down,
+        );
+    }
+
+    // C major scale across positions (string 5 fret 3 -> string 1 fret 8)
+    let scale: [(u8, i32); 9] = [
+        (5, 3), (4, 0), (4, 2), (4, 3), (3, 0), (3, 2), (2, 0), (2, 1), (1, 0),
+    ];
+    for (i, &(s, f)) in scale.iter().enumerate() {
+        let dir = if i % 2 == 0 {
+            PickDirection::Down
+        } else {
+            PickDirection::Up
+        };
+        let dur = if i == scale.len() - 1 { None } else { Some(0.32) };
+        tl.note(7.4 + (i as f32) * 0.34, dur, s, f, 0.78, Articulation::Normal, dir);
+    }
+
+    let (l, r) = tl.render(&PROFILE_STEEL_DREADNOUGHT, |_| {}, 12.2);
+    save_and_report(out_dir, "01_open_strings_and_scale.wav", &l, &r);
+}
+
+fn render_02_acoustic_8beat_strum(out_dir: &Path) {
+    let mut tl = Timeline::new();
+    let bpm = 104.0f32;
+    let eighth = 30.0 / bpm;
+
+    // Real guitar voicings [s6, s5, s4, s3, s2, s1]
+    let c_maj = [None, Some(3), Some(2), Some(0), Some(1), Some(0)];
+    let g_maj = [Some(3), Some(2), Some(0), Some(0), Some(0), Some(3)];
+    let a_min = [None, Some(0), Some(2), Some(2), Some(1), Some(0)];
+    let f_maj = [Some(1), Some(3), Some(3), Some(2), Some(1), Some(1)];
+
+    let prog = [c_maj, g_maj, a_min, f_maj, c_maj, g_maj, c_maj];
+    let mut t = 0.20f32;
+
+    for (bar_idx, &chord) in prog.iter().enumerate() {
+        if bar_idx == prog.len() - 1 {
+            // Final ringing bar with gentle arpeggiated strum
+            tl.strum(t, chord, true, 0.88, 12.0, Articulation::LetRing);
+            t += eighth * 8.0;
+            break;
+        }
+        // Classic 8-beat strum pattern: D - D U - U D U (with brush on beat 4.5 on odd bars)
+        // Beat 1: Down accent
+        tl.strum(t, chord, true, 0.90, 5.5, Articulation::Accent);
+        // Beat 2: Down
+        tl.strum(t + eighth * 2.0, chord, true, 0.78, 5.0, Articulation::Normal);
+        // Beat 2.5: Up
+        tl.strum(t + eighth * 3.0, chord, false, 0.68, 4.2, Articulation::Normal);
+        // Beat 3.5: Up (syncopated tie across beat 3)
+        tl.strum(t + eighth * 5.0, chord, false, 0.70, 4.2, Articulation::Normal);
+        // Beat 4: Down or Brush
+        if bar_idx % 2 == 1 {
+            tl.strum(t + eighth * 6.0, chord, true, 0.76, 3.0, Articulation::Brush);
+        } else {
+            tl.strum(t + eighth * 6.0, chord, true, 0.82, 5.0, Articulation::Normal);
+        }
+        // Beat 4.5: Up
+        tl.strum(t + eighth * 7.0, chord, false, 0.66, 4.0, Articulation::Normal);
+        // Clean chord change mute right before bar 4 -> 5
+        if bar_idx == 3 {
+            tl.damper(t + eighth * 7.75);
+        }
+        t += eighth * 8.0;
+    }
+
+    let (l, r) = tl.render(&PROFILE_STEEL_DREADNOUGHT, |_| {}, t + 2.2);
+    save_and_report(out_dir, "02_acoustic_8beat_strum.wav", &l, &r);
+}
+
+fn render_03_fingerstyle_arpeggio(out_dir: &Path) {
+    let mut tl = Timeline::new();
+    let bpm = 86.0f32;
+    let eighth = 30.0 / bpm;
+    let mut t = 0.20f32;
+
+    // Em -> C -> G -> D/F# -> Em
+    // Each bar: thumb bass + finger pattern (p - i - m - a - m - i - m - i)
+    let bars: [(u8, i32, [(u8, i32); 7]); 4] = [
+        // Em: 6f0 bass, 4f2, 3f0, 2f0, 1f0
+        (6, 0, [(4, 2), (3, 0), (2, 0), (1, 0), (2, 0), (3, 0), (2, 0)]),
+        // C: 5f3 bass, 4f2, 3f0, 2f1, 1f0
+        (5, 3, [(4, 2), (3, 0), (2, 1), (1, 0), (2, 1), (3, 0), (2, 1)]),
+        // G: 6f3 bass, 4f0, 3f0, 2f0, 1f3
+        (6, 3, [(4, 0), (3, 0), (2, 0), (1, 3), (2, 0), (3, 0), (2, 0)]),
+        // D/F#: 6f2 bass, 4f0, 3f2, 2f3, 1f2
+        (6, 2, [(4, 0), (3, 2), (2, 3), (1, 2), (2, 3), (3, 2), (2, 3)]),
+    ];
+
+    for (bass_s, bass_f, pattern) in bars {
+        tl.note(t, None, bass_s, bass_f, 0.82, Articulation::LetRing, PickDirection::Thumb);
+        for (i, &(s, f)) in pattern.iter().enumerate() {
+            let vel = if i == 3 { 0.76 } else { 0.64 };
+            tl.note(
+                t + eighth * ((i + 1) as f32),
+                None,
+                s,
+                f,
+                vel,
+                Articulation::LetRing,
+                PickDirection::Finger,
+            );
+        }
+        t += eighth * 8.0;
+    }
+
+    // Final Em chord softly rolled with thumb
+    let em = [Some(0), Some(2), Some(2), Some(0), Some(0), Some(0)];
+    tl.strum(t, em, true, 0.72, 22.0, Articulation::LetRing);
+
+    let (l, r) = tl.render(
+        &PROFILE_STEEL_FINGERSTYLE,
+        |eng| {
+            eng.set_plain_parameter(GuitarParamId::FingerMix, 0.86);
+            eng.set_plain_parameter(GuitarParamId::PickPosition, 0.28);
+            eng.set_plain_parameter(GuitarParamId::SympatheticLevel, 0.36);
+        },
+        t + 3.4,
+    );
+    save_and_report(out_dir, "03_fingerstyle_arpeggio.wav", &l, &r);
+}
+
+fn render_04_palm_mute_and_cutting(out_dir: &Path) {
+    let mut tl = Timeline::new();
+    let bpm = 112.0f32;
+    let eighth = 30.0 / bpm;
+    let mut t = 0.20f32;
+
+    let e5 = [Some(0), Some(2), Some(2), None, None, None];
+    let g5 = [Some(3), Some(5), Some(5), None, None, None];
+    let a5 = [None, Some(0), Some(2), Some(2), None, None];
+    let em_full = [Some(0), Some(2), Some(2), Some(0), Some(0), Some(0)];
+
+    // Bar 1-2: Palm-muted 8th chug with open accents on beats 2.5 and 4
+    for chord in [e5, g5] {
+        for i in 0..8 {
+            let open_hit = i == 3 || i == 6;
+            let art = if open_hit {
+                Articulation::Accent
+            } else {
+                Articulation::PalmMute
+            };
+            let vel = if open_hit { 0.92 } else { 0.78 };
+            tl.strum(t + (i as f32) * eighth, chord, true, vel, 3.0, art);
+        }
+        t += eighth * 8.0;
+    }
+
+    // Bar 3: Funky brush + staccato + explicit mute (.m)
+    tl.strum(t, a5, true, 0.90, 4.0, Articulation::Accent);
+    tl.damper(t + eighth * 1.4);
+    tl.strum(t + eighth * 2.0, em_full, true, 0.76, 2.5, Articulation::Brush);
+    tl.strum(t + eighth * 2.5, em_full, false, 0.72, 2.5, Articulation::Brush);
+    tl.strum(t + eighth * 3.0, em_full, true, 0.92, 4.5, Articulation::Accent);
+    tl.damper(t + eighth * 5.0);
+    tl.strum(t + eighth * 6.0, e5, true, 0.80, 3.0, Articulation::PalmMute);
+    tl.strum(t + eighth * 7.0, e5, true, 0.85, 3.0, Articulation::PalmMute);
+    t += eighth * 8.0;
+
+    // Final Em hit
+    tl.strum(t, em_full, true, 0.94, 6.0, Articulation::LetRing);
+
+    let (l, r) = tl.render(
+        &PROFILE_STEEL_BRIGHT_PICK,
+        |eng| {
+            eng.set_plain_parameter(GuitarParamId::PickPosition, 0.14);
+            eng.set_plain_parameter(GuitarParamId::PickHardness, 0.78);
+            eng.set_plain_parameter(GuitarParamId::PalmMuteDepth, 0.80);
+        },
+        t + 2.4,
+    );
+    save_and_report(out_dir, "04_palm_mute_and_cutting.wav", &l, &r);
+}
+
+fn render_05_techniques_showcase(out_dir: &Path) {
+    let mut tl = Timeline::new();
+    let mut t = 0.20f32;
+
+    // 1. Hammer-on & Pull-off legato on string 3 (G3: 0 -> H2 -> H4 -> P2 -> P0)
+    tl.note(t, None, 3, 0, 0.84, Articulation::Normal, PickDirection::Down);
+    tl.note(t + 0.30, None, 3, 2, 0.80, Articulation::Hammer, PickDirection::Auto);
+    tl.note(t + 0.60, None, 3, 4, 0.82, Articulation::Hammer, PickDirection::Auto);
+    tl.note(t + 0.95, None, 3, 2, 0.76, Articulation::Pull, PickDirection::Auto);
+    tl.note(t + 1.25, Some(0.55), 3, 0, 0.74, Articulation::Pull, PickDirection::Auto);
+    t += 2.2;
+
+    // 2. Slide up & down on wound string 4 (D3: fret 2 -> slide 7 -> slide 5 -> gliss 2) with string squeak
+    tl.note(t, None, 4, 2, 0.86, Articulation::Normal, PickDirection::Down);
+    tl.note(t + 0.35, None, 4, 7, 0.82, Articulation::Slide, PickDirection::Auto);
+    tl.note(t + 0.90, None, 4, 5, 0.78, Articulation::Slide, PickDirection::Auto);
+    tl.note(t + 1.35, Some(0.50), 4, 2, 0.76, Articulation::Gliss, PickDirection::Auto);
+    t += 2.2;
+
+    // 3. Whole-step Bend (+2 semitones) + Vibrato on string 2 fret 8 (G4 -> A4 -> vibrato -> release)
+    let bend_id = tl.note(t, Some(1.90), 2, 8, 0.88, Articulation::Bend, PickDirection::Down);
+    // Smooth bend curve over 180 ms
+    for step in 1..=18 {
+        let frac = (step as f32) / 18.0;
+        let semi = 2.0 * (0.5 - 0.5 * (std::f32::consts::PI * frac).cos());
+        tl.push_sec(
+            t + 0.16 + frac * 0.18,
+            GuitarEvent::PitchBend {
+                event_id: bend_id,
+                semitones: semi,
+            },
+        );
+    }
+    // Vibrato at peak
+    tl.push_sec(
+        t + 0.42,
+        GuitarEvent::Vibrato {
+            event_id: bend_id,
+            depth_norm: 0.85,
+        },
+    );
+    // Bend release back to 0
+    for step in 1..=12 {
+        let frac = (step as f32) / 12.0;
+        tl.push_sec(
+            t + 1.25 + frac * 0.14,
+            GuitarEvent::PitchBend {
+                event_id: bend_id,
+                semitones: 2.0 * (1.0 - frac),
+            },
+        );
+    }
+    tl.push_sec(
+        t + 1.25,
+        GuitarEvent::Vibrato {
+            event_id: bend_id,
+            depth_norm: 0.0,
+        },
+    );
+    t += 2.3;
+
+    // 4. Natural Harmonics (12F on strings 6, 4, 3, 2, 1 + 7F on string 3)
+    let harm_notes: [(u8, i32); 5] = [(6, 12), (4, 12), (3, 12), (2, 12), (3, 7)];
+    for (i, &(s, node)) in harm_notes.iter().enumerate() {
+        let id = tl.alloc_id();
+        let open_p = OPEN_STD[(s - 1) as usize];
+        tl.push_sec(
+            t + (i as f32) * 0.42,
+            GuitarEvent::NoteOn {
+                event_id: id,
+                pitch_semitones: open_p,
+                velocity: 0.82,
+                articulation: Articulation::Harmonic,
+                string: Some(s),
+                fret: Some(node),
+                pick_direction: PickDirection::Finger,
+                harmonic_node: node,
+            },
+        );
+    }
+    t += 3.2;
+
+    // 5. Dead notes (x) + Brush + Mute (.m)
+    tl.note(t, None, 6, 3, 0.85, Articulation::DeadNote, PickDirection::Down);
+    tl.note(t + 0.18, None, 5, 3, 0.80, Articulation::DeadNote, PickDirection::Up);
+    let g_maj = [Some(3), Some(2), Some(0), Some(0), Some(0), Some(3)];
+    tl.strum(t + 0.36, g_maj, true, 0.88, 5.0, Articulation::Normal);
+    tl.damper(t + 0.90);
+
+    let (l, r) = tl.render(
+        &PROFILE_STEEL_DREADNOUGHT,
+        |eng| {
+            eng.set_plain_parameter(GuitarParamId::SqueakLevel, 0.45);
+        },
+        t + 1.6,
+    );
+    save_and_report(out_dir, "05_techniques_showcase.wav", &l, &r);
+}
+
+fn main() {
+    let out_dir = Path::new("samples_out");
+    fs::create_dir_all(out_dir).expect("create samples_out");
+    let args: Vec<String> = std::env::args().collect();
+    if args.len() >= 2 && args[1] == "--song" {
+        let song_path = args
+            .get(2)
+            .map(Path::new)
+            .unwrap_or_else(|| Path::new("../vscode-guitar-dsl/samples/sample_gozen0jino_page.guitardsl"));
+        song_guitardsl::render_gozen0jino_page(song_path, out_dir);
+        return;
+    }
+
+    println!("Rendering GuitarPhys acoustic guitar samples (48 kHz / 16-bit stereo)...");
+    render_01_open_strings_and_scale(out_dir);
+    render_02_acoustic_8beat_strum(out_dir);
+    render_03_fingerstyle_arpeggio(out_dir);
+    render_04_palm_mute_and_cutting(out_dir);
+    render_05_techniques_showcase(out_dir);
+
+    let default_song = Path::new("../vscode-guitar-dsl/samples/sample_gozen0jino_page.guitardsl");
+    if default_song.exists() {
+        song_guitardsl::render_gozen0jino_page(default_song, out_dir);
+    }
+    println!("Done. Files written to {}/", out_dir.display());
+}
