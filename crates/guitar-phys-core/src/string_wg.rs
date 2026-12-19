@@ -490,54 +490,61 @@ impl PhysicalString {
             );
 
         if is_legato {
+            let pitch_jump = abs_f32(sounding_pitch - self.current_pitch);
             self.base_pitch = sounding_pitch;
             self.target_pitch = sounding_pitch;
             self.last_slide_fret = prev_fret;
             let slide_ms = match p.articulation {
-                Articulation::Hammer => 3.5,
-                Articulation::Pull => 4.0,
+                Articulation::Hammer => 2.5,
+                Articulation::Pull => 2.5,
                 Articulation::Slide => 52.0,
                 Articulation::Gliss => 85.0,
-                _ => 4.0,
+                _ => 3.0,
             };
-            let diff = abs_f32(sounding_pitch - self.current_pitch);
             let samples = (self.sample_rate * slide_ms * 0.001).max(1.0);
-            self.pitch_slew_per_sample = (diff / samples).max(0.0005);
+            self.pitch_slew_per_sample = (pitch_jump / samples).max(0.0005);
 
-            // Legato excitation without wiping existing string vibration (reset excitation filter cleanly)
+            // Legato excitation: for Hammer/Pull, cleanly damp old-pitch standing wave with smooth
+            // xfade_tail so stretching delay_y never causes destructive fundamental cancellation / octave squeal!
             self.repluck_damp_samples = 0;
             self.exc_lpf_state = 0.0;
             self.exc_lpf_state2 = 0.0;
             self.comb_buf = [0.0; COMB_BUF_LEN];
             self.comb_flush_samples = 0;
-            let amp = vel * 0.42 * str_prof.relative_gain;
+            if matches!(p.articulation, Articulation::Hammer | Articulation::Pull) && pitch_jump > 0.25 {
+                self.xfade_tail = sanitize(self.xfade_tail + self.prev_bridge_out * 0.78);
+                self.damp_waveguide_uniform(0.22);
+                self.hf_smooth_y = str_prof.hf_loss_y;
+                self.hf_smooth_x = str_prof.hf_loss_x;
+            }
+            let amp = vel * 0.68 * str_prof.relative_gain;
             match p.articulation {
                 Articulation::Hammer => {
-                    // Fret impact pulse: mostly vertical + subtle fret click
-                    self.exc_total_samples = (self.sample_rate * 0.0014).max(8.0) as u32;
+                    // Warm, singing fret-impact legato with full fundamental
+                    self.exc_total_samples = (self.sample_rate * 0.0022).max(12.0) as u32;
                     self.exc_pos = 0;
-                    self.exc_amp_y = amp * 0.72;
-                    self.exc_amp_x = amp * 0.34;
-                    self.exc_pick_pos = 0.42; // near fret / mid-string
-                    self.exc_lpf_a = one_pole_coeff(2400.0 + 2200.0 * vel, self.sample_rate);
-                    self.exc_noise_gain = 0.022 * vel * p.pick_noise;
-                    self.exc_noise_samples = (self.sample_rate * 0.0020) as u32;
+                    self.exc_amp_y = amp * 0.66;
+                    self.exc_amp_x = amp * 0.36;
+                    self.exc_pick_pos = 0.27;
+                    self.exc_lpf_a = one_pole_coeff(2200.0 + 1800.0 * vel, self.sample_rate);
+                    self.exc_noise_gain = 0.012 * vel * p.pick_noise;
+                    self.exc_noise_samples = (self.sample_rate * 0.0016) as u32;
                     self.exc_noise_total = self.exc_noise_samples.max(1);
                     self.exc_nail_gain = 0.0;
                     self.exc_nail_samples = 0;
                     self.comb_flush_samples = 0;
-                    self.pending_body_tap += 0.03 * vel;
+                    self.pending_body_tap += 0.018 * vel;
                 }
                 Articulation::Pull => {
-                    // Left-hand finger release: horizontal-leaning gentle pluck
-                    self.exc_total_samples = (self.sample_rate * 0.0020).max(8.0) as u32;
+                    // Warm, full left-hand finger-release pluck (never hollow or octave-flipped)
+                    self.exc_total_samples = (self.sample_rate * 0.0024).max(12.0) as u32;
                     self.exc_pos = 0;
-                    self.exc_amp_y = amp * 0.46;
-                    self.exc_amp_x = amp * 0.68;
-                    self.exc_pick_pos = 0.36;
-                    self.exc_lpf_a = one_pole_coeff(2000.0 + 1800.0 * vel, self.sample_rate);
-                    self.exc_noise_gain = 0.015 * vel * p.pick_noise;
-                    self.exc_noise_samples = (self.sample_rate * 0.0018) as u32;
+                    self.exc_amp_y = amp * 0.56;
+                    self.exc_amp_x = amp * 0.48;
+                    self.exc_pick_pos = 0.26;
+                    self.exc_lpf_a = one_pole_coeff(2100.0 + 1700.0 * vel, self.sample_rate);
+                    self.exc_noise_gain = 0.010 * vel * p.pick_noise;
+                    self.exc_noise_samples = (self.sample_rate * 0.0016) as u32;
                     self.exc_noise_total = self.exc_noise_samples.max(1);
                     self.exc_nail_gain = 0.0;
                     self.exc_nail_samples = 0;
@@ -617,16 +624,22 @@ impl PhysicalString {
         let vel_bright = clamp(eff_vel * eff_vel * 0.70 + eff_vel * 0.30, 0.05, 1.0);
         let eff_hardness = clamp(p.pick_hardness * (0.35 + 0.80 * eff_vel), 0.0, 1.0);
 
-        let pick_ms = exc_prof.pick_pulse_ms_soft
-            + (exc_prof.pick_pulse_ms_hard - exc_prof.pick_pulse_ms_soft) * eff_hardness;
-        let pulse_ms = pick_ms * (1.0 - finger_amt) + exc_prof.finger_pulse_ms * finger_amt;
+        // String-gauge-scaled pluck slip duration: thin plain steel strings (1-2) slip off finger/pick
+        // much faster (0.55-1.15 ms) than thick wound bass strings (1.2-2.2 ms), giving authentic plucked
+        // guitar harmonic richness (H2-H6) instead of a smooth felt-hammer piano tone!
+        let gauge_pulse_scale = 0.52 + 0.52 * str_prof.wound_factor;
+        let pick_ms = (exc_prof.pick_pulse_ms_soft
+            + (exc_prof.pick_pulse_ms_hard - exc_prof.pick_pulse_ms_soft) * eff_hardness)
+            * gauge_pulse_scale;
+        let finger_ms = exc_prof.finger_pulse_ms * (0.48 + 0.50 * str_prof.wound_factor);
+        let pulse_ms = pick_ms * (1.0 - finger_amt) + finger_ms * finger_amt;
 
-        let pick_lpf = (exc_prof.pick_lpf_hz_soft * 0.68)
-            + (exc_prof.pick_lpf_hz_hard * 0.86 - exc_prof.pick_lpf_hz_soft * 0.68)
+        let pick_lpf = (exc_prof.pick_lpf_hz_soft * 0.78)
+            + (exc_prof.pick_lpf_hz_hard * 0.92 - exc_prof.pick_lpf_hz_soft * 0.78)
                 * clamp(eff_hardness * vel_bright, 0.0, 1.0);
-        let fret_warmth = 1.0 - clamp((new_fret as f32) * 0.008, 0.0, 0.12);
+        let fret_warmth = 1.0 - clamp((new_fret as f32) * 0.006, 0.0, 0.09);
         let lpf_hz = (pick_lpf * (1.0 - finger_amt)
-            + (exc_prof.finger_lpf_hz * (0.74 + 0.94 * vel_bright)) * finger_amt)
+            + (exc_prof.finger_lpf_hz * (0.95 + 1.05 * vel_bright)) * finger_amt)
             * fret_warmth;
 
         // Polarization split: Down leans vertical (stronger attack), Up leans slightly more horizontal
@@ -684,10 +697,10 @@ impl PhysicalString {
             self.exc_noise_samples = ((self.sample_rate * (0.0016 + 0.0024 * eff_vel)) as u32).clamp(20, 260);
             self.exc_noise_total = self.exc_noise_samples.max(1);
 
-            // Fingernail micro-transient when fingerpicking (smooth Hann-windowed, zero step splash)
+            // Fingernail micro-transient when fingerpicking (smooth Hann-windowed tactile release, zero step splash)
             self.exc_nail_gain =
-                finger_amt * exc_prof.nail_transient_gain * vel_bright * 0.45;
-            self.exc_nail_samples = ((self.sample_rate * 0.00075) as u32).clamp(12, 72);
+                finger_amt * exc_prof.nail_transient_gain * vel_bright * 0.78;
+            self.exc_nail_samples = ((self.sample_rate * 0.00068) as u32).clamp(12, 64);
             self.exc_nail_total = self.exc_nail_samples.max(1);
             self.comb_flush_samples = 0;
 
@@ -930,7 +943,14 @@ impl PhysicalString {
         // Release damping when left hand lifts (unless let-ring is active OR unplucked open sympathetic string)
         let let_ring_active = self.let_ring || gp.cc_let_ring >= 0.5;
         let is_open_symp_idle = !self.active && !self.symp_muted && self.current_fret == 0;
-        if !self.note_held && !let_ring_active && !self.is_dead_or_brush && !is_open_symp_idle {
+        if is_open_symp_idle {
+            // Unplucked idle open strings add warm body halo while notes sound, but settle cleanly
+            // within ~250 ms after rests (no lingering dissonant open-string drone after melody stops!).
+            t60_y = t60_y.min(0.28);
+            t60_x = t60_x.min(0.38);
+            hf_y = hf_y.max(0.28);
+            hf_x = hf_x.max(0.26);
+        } else if !self.note_held && !let_ring_active && !self.is_dead_or_brush {
             t60_y = t60_y.min(0.075);
             t60_x = t60_x.min(0.090);
             hf_y = hf_y.max(0.42);
@@ -1042,23 +1062,24 @@ impl PhysicalString {
             let ref_len = self.sample_rate * 0.0012;
             let area_norm = (ref_len / (self.exc_total_samples as f32).max(1.0)).clamp(0.70, 1.85);
             if self.exc_pos < self.exc_total_samples {
-                // Clean asymmetric pick-release velocity pulse (zero broadband noise jitter)
+                // Authentic plucked guitar slip-release velocity pulse (84% smooth string tension build,
+                // 16% crisp slip-off release -> rich plucked guitar H2-H6 harmonics, never piano hammer!)
                 let phase = (self.exc_pos as f32 + 0.5) / (self.exc_total_samples as f32);
-                let shape = if phase < 0.76 {
-                    let u = phase / 0.76;
+                let shape = if phase < 0.84 {
+                    let u = phase / 0.84;
                     u * u * (3.0 - 2.0 * u)
                 } else {
-                    let u = (1.0 - phase) / 0.24;
+                    let u = (1.0 - phase) / 0.16;
                     u * u
                 };
                 raw += shape * area_norm;
                 self.exc_pos += 1;
             }
-            // 2-pole cascaded pluck shaping (-12 dB/oct finite pick width rolloff -> warm, singing bronze tone)
+            // Gently damped pluck shaping (1st pole sets warmth, light 2nd pole keeps natural steel guitar bite)
             self.exc_lpf_state = (1.0 - self.exc_lpf_a) * raw + self.exc_lpf_a * self.exc_lpf_state;
-            let a2 = self.exc_lpf_a * 0.68;
+            let a2 = self.exc_lpf_a * 0.42;
             self.exc_lpf_state2 = (1.0 - a2) * self.exc_lpf_state + a2 * self.exc_lpf_state2;
-            let mut shaped = self.exc_lpf_state2 * 1.14;
+            let mut shaped = self.exc_lpf_state2 * 1.10;
 
             // Silky, warm band-limited (~2.4 kHz) tortoiseshell-on-bronze pick contact (zero hissy white noise!)
             if self.exc_noise_samples > 0 {
@@ -1136,7 +1157,8 @@ impl PhysicalString {
 
         // Write next samples into dual-polarization waveguide rings (strictly linear passive in normal range;
         // C1-continuous soft safety guard only above |x| > 2.5 to prevent numerical runaway).
-        let symp = clamp(eff_symp, -0.15, 0.15);
+        let symp_scale = if is_open_symp_idle { 0.32 } else { 1.0 };
+        let symp = clamp(eff_symp * symp_scale, -0.15, 0.15);
         let raw_next_y = post_y + exc_y + symp * 0.75;
         let raw_next_x = rot_x + exc_x + symp * 0.25;
         #[inline]

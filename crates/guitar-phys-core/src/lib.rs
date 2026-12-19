@@ -1111,4 +1111,83 @@ mod tests {
             max_d3_vib
         );
     }
+
+    #[test]
+    fn test_pull_off_keeps_fundamental_and_clean_rest_tail() {
+        let mut eng = GuitarEngine::new(&PROFILE_STEEL_FINGERSTYLE);
+        eng.prepare(48_000.0, 128);
+        eng.reset(77);
+        eng.set_plain_parameter(GuitarParamId::FingerMix, 0.44);
+        eng.set_plain_parameter(GuitarParamId::PickPosition, 0.19);
+        eng.set_plain_parameter(GuitarParamId::SympatheticLevel, 0.14);
+
+        let mut l = vec![0.0f32; 48_000];
+        let mut r = vec![0.0f32; 48_000];
+
+        // Pluck E5 (MIDI 76) on string 1 fret 12 for 220 ms, then Pull-off to D5 (MIDI 74, fret 10) for 220 ms, then NoteOff
+        eng.handle_event(GuitarEvent::NoteOn {
+            event_id: 1,
+            pitch_semitones: 76.0,
+            velocity: 0.78,
+            articulation: Articulation::Normal,
+            string: Some(1),
+            fret: Some(12),
+            pick_direction: PickDirection::Down,
+            harmonic_node: 0,
+        });
+        eng.process_block(&mut l[0..10_560], &mut r[0..10_560]);
+
+        eng.handle_event(GuitarEvent::NoteOn {
+            event_id: 2,
+            pitch_semitones: 74.0,
+            velocity: 0.75,
+            articulation: Articulation::Pull,
+            string: Some(1),
+            fret: Some(10),
+            pick_direction: PickDirection::Auto,
+            harmonic_node: 0,
+        });
+        eng.process_block(&mut l[10_560..21_120], &mut r[10_560..21_120]);
+
+        eng.handle_event(GuitarEvent::NoteOff {
+            event_id: 2,
+            release_velocity: 0.4,
+        });
+        eng.process_block(&mut l[21_120..48_000], &mut r[21_120..48_000]);
+
+        // Measure fundamental (587.33 Hz) vs 2nd harmonic (1174.66 Hz) during Pull-off sustain (12000..19000)
+        let goertzel_mag = |freq_hz: f32, start: usize, end: usize| -> f32 {
+            let mut re = 0.0f32;
+            let mut im = 0.0f32;
+            let w = crate::math::TWO_PI * freq_hz / 48_000.0;
+            for i in start..end {
+                let x = 0.5 * (l[i] + r[i]);
+                let ph = w * ((i - start) as f32);
+                re += x * crate::math::cos_f32(ph);
+                im += x * crate::math::sin_f32(ph);
+            }
+            (re * re + im * im).sqrt() / ((end - start) as f32)
+        };
+        let h1 = goertzel_mag(587.33, 12_000, 19_000);
+        let h2 = goertzel_mag(1174.66, 12_000, 19_000);
+        assert!(
+            h1 > h2 * 1.2,
+            "Pull-off suffered fundamental cancellation / octave squeal: h1={} h2={}",
+            h1,
+            h2
+        );
+
+        // Verify clean rest tail 300ms after NoteOff (no loud lingering open-string ghost drone!)
+        let mut tail_sq = 0.0f32;
+        for i in 35_520..48_000 {
+            let m = 0.5 * (l[i] + r[i]);
+            tail_sq += m * m;
+        }
+        let tail_rms = (tail_sq / (48_000 - 35_520) as f32).sqrt();
+        assert!(
+            tail_rms < 1.5e-4,
+            "Rest tail still has lingering sympathetic ghost drone: tail_rms={}",
+            tail_rms
+        );
+    }
 }

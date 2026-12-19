@@ -315,12 +315,13 @@ fn pick_melody_position(midi: i32, prev_fret: i32, prev_string: u8) -> (u8, i32)
         if !(0..=17).contains(&fret) {
             continue;
         }
-        // Prefer frets 2..12 on strings 1..3 for warm singing acoustic lead tone
-        let target_center = if midi >= 72 { 9.0 } else { 5.5 };
-        let range_cost = (fret as f32 - target_center).abs() * 0.45;
-        let jump_cost = (fret - prev_fret).abs() as f32 * 0.95;
-        let string_cost = if s == prev_string { 0.35 } else { 0.0 };
-        let open_penalty = if fret == 0 && prev_fret >= 4 { 2.0 } else { 0.0 };
+        // Prefer open/lower-mid frets (0..8) on strings 1..3 for authentic singing acoustic guitar resonance
+        // (avoids choked high-fret marimba/piano tone on string 1 frets 10-12 when lower positions exist)
+        let target_center = if midi >= 74 { 7.0 } else { 3.5 };
+        let range_cost = (fret as f32 - target_center).abs() * 0.48;
+        let jump_cost = (fret - prev_fret).abs() as f32 * 0.85;
+        let string_cost = if s == prev_string { 0.45 } else { 0.0 };
+        let open_penalty = if fret == 0 && prev_fret >= 5 { 1.2 } else { 0.0 };
         let s4_penalty = if s == 4 { 2.5 } else { 0.0 };
         let cost = range_cost + jump_cost + string_cost + open_penalty + s4_penalty;
         if cost < best_cost {
@@ -531,18 +532,39 @@ pub fn render_gozen0jino_page(guitardsl_path: &Path, out_dir: &Path, strum_param
                     };
                     mel_pick_alt = !mel_pick_alt;
 
-                    // Natural slight legato gate (longer on sustained notes, crisp release before rests)
+                    // Natural guitar ring & legato phrasing (NOT piano dampers!):
+                    // - Before rests: crisp left-hand release (0.86)
+                    // - Into same-string Hammer/Pull: seamless overlap (1.02)
+                    // - Moving to a DIFFERENT string: natural acoustic guitar cross-string ring (1.45)!
                     let next_is_rest = m
                         .melody
                         .get(n_idx + 1)
                         .map(|nx| nx.midi.is_none())
                         .unwrap_or(false);
+                    let next_info = m.melody.get(n_idx + 1).and_then(|nx| {
+                        let nx_midi = nx.midi?;
+                        let (nx_str, nx_fret) = pick_melody_position(nx_midi, fret, string_num);
+                        let nx_beat = m_beat + mn.beats;
+                        let nx_offbeat = (nx_beat - nx_beat.round()).abs() > 0.2;
+                        let is_legato = nx_str == string_num
+                            && mn.beats <= 0.55
+                            && nx.beats <= 0.55
+                            && nx_offbeat
+                            && (1..=2).contains(&(nx_fret - fret).abs());
+                        Some((nx_str, is_legato))
+                    });
                     let gate = if next_is_rest {
                         0.86
-                    } else if prev_was_same_str {
-                        0.95
+                    } else if let Some((nx_str, is_legato)) = next_info {
+                        if is_legato {
+                            1.02
+                        } else if nx_str != string_num {
+                            1.45
+                        } else {
+                            0.96
+                        }
                     } else {
-                        0.98
+                        1.15
                     };
                     // Idiomatic left-hand hammer-on / pull-off on off-beat stepwise 8th-note runs
                     let offbeat = (m_beat - m_beat.round()).abs() > 0.2;
@@ -618,18 +640,18 @@ pub fn render_gozen0jino_page(guitardsl_path: &Path, out_dir: &Path, strum_param
         total_sec,
     );
 
-    // Render Guitar 2: Lead Steel Fingerstyle OM (warm intimate solo fingerstyle acoustic lead)
+    // Render Guitar 2: Lead Steel Fingerstyle OM (unmistakable warm plucked steel-string acoustic lead)
     let (lead_l, lead_r) = lead_tl.render(
         &PROFILE_STEEL_FINGERSTYLE,
         |eng: &mut GuitarEngine| {
-            eng.set_plain_parameter(GuitarParamId::FingerMix, 0.68);
-            eng.set_plain_parameter(GuitarParamId::PickPosition, 0.28);
-            eng.set_plain_parameter(GuitarParamId::PickHardness, 0.42);
-            eng.set_plain_parameter(GuitarParamId::PickNoise, 0.08);
-            eng.set_plain_parameter(GuitarParamId::SqueakLevel, 0.06);
-            eng.set_plain_parameter(GuitarParamId::SympatheticLevel, 0.42);
-            eng.set_plain_parameter(GuitarParamId::BodyAirResonance, 0.70);
-            eng.set_plain_parameter(GuitarParamId::BodyBrightness, 0.60);
+            eng.set_plain_parameter(GuitarParamId::FingerMix, 0.44);
+            eng.set_plain_parameter(GuitarParamId::PickPosition, 0.19);
+            eng.set_plain_parameter(GuitarParamId::PickHardness, 0.56);
+            eng.set_plain_parameter(GuitarParamId::PickNoise, 0.20);
+            eng.set_plain_parameter(GuitarParamId::SqueakLevel, 0.08);
+            eng.set_plain_parameter(GuitarParamId::SympatheticLevel, 0.14);
+            eng.set_plain_parameter(GuitarParamId::BodyAirResonance, 0.72);
+            eng.set_plain_parameter(GuitarParamId::BodyBrightness, 0.64);
             eng.set_plain_parameter(GuitarParamId::VibratoRate, 5.1);
             eng.set_plain_parameter(GuitarParamId::VibratoDepth, 15.0);
             eng.set_plain_parameter(GuitarParamId::StereoWidth, 0.52);
