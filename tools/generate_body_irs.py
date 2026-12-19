@@ -29,21 +29,23 @@ def band_target_gain(freq: float, kind: str) -> float:
         return 0.04 * (freq / 55.0) ** 3
 
     if kind == "steel_dreadnought":
-        # Warm studio-miked spruce/mahogany-rosewood dreadnought: round A0 chest, open de-boxed low-mids,
-        # rich mahogany midrange, silky phosphor-bronze shimmer
-        a0_f, t1_f, b1_f = 98.0, 190.0, 248.0
-        a0_db, dip_db, t1_db = 6.2, -3.2, 5.4
-        box_dip_db, mid_wood_db, shimmer_db, air_cut_hz = -2.8, 2.4, 2.8, 6600.0
+        # Real studio-miked all-solid Sitka Spruce + Mahogany/Rosewood Dreadnought (Yamaha FG/FSX5 & Martin D-28):
+        # Deep warm A0 chest, authentic A0/T1,1 wooden-box notch, lush T(1,1) spruce bloom, de-boxed 345Hz,
+        # rich singing mahogany 650-1600Hz, alive phosphor-bronze 2.5-4.5kHz sparkle, silky condenser top!
+        a0_f, t1_f, b1_f = 98.0, 192.0, 250.0
+        a0_db, dip_db, t1_db = 7.2, -5.8, 6.2
+        box_dip_db, mid_wood_db, shimmer_db, air_cut_hz = -3.4, 2.6, 3.0, 6400.0
     elif kind == "steel_fingerstyle":
-        # Intimate warm solo fingerstyle OM / Yamaha FSX5 concert body:
-        # Lush round A0+T(1,1) wood warmth, de-boxed 350 Hz, tender golden mahogany mids, silky singing bronze shimmer
-        a0_f, t1_f, b1_f = 102.0, 198.0, 258.0
-        a0_db, dip_db, t1_db = 5.8, -2.8, 5.6
-        box_dip_db, mid_wood_db, shimmer_db, air_cut_hz = -2.6, 3.0, 2.8, 6400.0
+        # Intimate studio-miked Concert/OM Fingerstyle (Yamaha FSX5 / OM-28 — warm solo guitar like Tsubasa):
+        # Round enveloping A0+T(1,1) chest warmth, crisp wooden anti-resonance, singing mahogany mids,
+        # unmistakable steel-string 2.4-4.5kHz bell & tactile clarity without brittle 5.5kHz spike!
+        a0_f, t1_f, b1_f = 103.0, 200.0, 262.0
+        a0_db, dip_db, t1_db = 6.8, -5.2, 6.4
+        box_dip_db, mid_wood_db, shimmer_db, air_cut_hz = -3.2, 3.2, 3.2, 6200.0
     else:  # steel_bright_pick
-        a0_f, t1_f, b1_f = 99.0, 194.0, 252.0
-        a0_db, dip_db, t1_db = 4.8, -3.4, 4.6
-        box_dip_db, mid_wood_db, shimmer_db, air_cut_hz = -2.4, 1.8, 3.6, 7600.0
+        a0_f, t1_f, b1_f = 99.0, 195.0, 254.0
+        a0_db, dip_db, t1_db = 5.4, -5.0, 5.2
+        box_dip_db, mid_wood_db, shimmer_db, air_cut_hz = -3.0, 2.0, 3.8, 7200.0
 
     # Log-frequency smooth bell contributions (in dB)
     def bell_db(f: float, fc: float, width_oct: float, gain_db: float) -> float:
@@ -51,27 +53,27 @@ def band_target_gain(freq: float, kind: str) -> float:
         return gain_db * math.exp(-0.5 * d * d)
 
     db = 0.0
-    # Gentle sub rolloff below 74 Hz so low E2 (82.4 Hz) & A0 (98 Hz) bloom warmly without rumble
-    if freq < 74.0:
-        db -= 22.0 * math.log2(74.0 / freq) ** 1.4
-    # Helmholtz A0 air cavity warmth (round wooden chest)
-    db += bell_db(freq, a0_f, 0.26, a0_db)
-    # Physical anti-resonance dip between A0 and T(1,1)
-    db += bell_db(freq, math.sqrt(a0_f * t1_f), 0.22, dip_db)
-    # Main top monopole T(1,1) + back coupling B1 wooden warmth
-    db += bell_db(freq, t1_f, 0.30, t1_db)
-    db += bell_db(freq, b1_f, 0.26, t1_db * 0.55)
-    # Natural de-boxing dip around 360 Hz (eliminates cardboard/honky synthetic midrange!)
-    db += bell_db(freq, 360.0, 0.38, box_dip_db)
-    # Golden all-solid mahogany/spruce midrange projection (680-1500 Hz)
-    db += bell_db(freq, 740.0, 0.55, mid_wood_db)
-    db += bell_db(freq, 1380.0, 0.52, mid_wood_db * 0.80)
-    # Silky phosphor-bronze bell shimmer (2.3-4.2 kHz) — alive and intimate, zero harshness
-    db += bell_db(freq, 2900.0, 0.58, shimmer_db)
-    # Condenser microphone silky HF rolloff above air_cut_hz
-    if freq > air_cut_hz * 0.65:
+    # Gentle sub rolloff below 72 Hz so E2 (82.4 Hz) & A0 (98 Hz) bloom with full acoustic warmth
+    if freq < 72.0:
+        db -= 22.0 * math.log2(72.0 / freq) ** 1.4
+    # Helmholtz A0 air cavity resonance (round wooden chest)
+    db += bell_db(freq, a0_f, 0.22, a0_db)
+    # Deep physical anti-resonance valley between A0 and T(1,1) -> signature "hollow wood box" acoustic realism!
+    db += bell_db(freq, math.sqrt(a0_f * t1_f), 0.19, dip_db)
+    # Main spruce top monopole T(1,1) + back coupling B1 wooden warmth
+    db += bell_db(freq, t1_f, 0.26, t1_db)
+    db += bell_db(freq, b1_f, 0.24, t1_db * 0.58)
+    # Natural de-boxing dip around 345 Hz (removes cardboard/synth honk, opens up stereo clarity!)
+    db += bell_db(freq, 345.0, 0.34, box_dip_db)
+    # Singing solid mahogany/spruce midrange formants (680-1600 Hz)
+    db += bell_db(freq, 760.0, 0.50, mid_wood_db)
+    db += bell_db(freq, 1450.0, 0.48, mid_wood_db * 0.85)
+    # Alive phosphor-bronze steel-string bell & fingernail presence (2.4-4.2 kHz — warm & crisp, never brittle!)
+    db += bell_db(freq, 2950.0, 0.56, shimmer_db)
+    # Large-diaphragm condenser silky HF rolloff above air_cut_hz
+    if freq > air_cut_hz * 0.62:
         ratio = freq / air_cut_hz
-        db -= 11.0 * math.log10(1.0 + ratio ** 3.6)
+        db -= 11.5 * math.log10(1.0 + ratio ** 3.6)
 
     return 10.0 ** (db / 20.0)
 
@@ -82,43 +84,42 @@ def synthesize_body_ir(kind: str, seed: int) -> tuple[list[float], list[float]]:
     ir_r = [0.0] * IR_LEN
 
     # 1. Explicit measured low-order coupled cavity & soundboard modes (< 760 Hz)
-    # Longer 85.3 ms IR lets A0/T(1,1)/B1 bloom naturally with higher wooden resonance Q!
+    # Authentic higher Q (13..20) reproduces the unmistakable hollow spruce/mahogany wooden box bloom!
     # Format: (freq_hz, Q, spectral_peak_amp, pol_l, pol_r, arrival_ms)
     if kind == "steel_dreadnought":
         low_modes = [
-            (98.0,  10.5, 1.48, -1.00, -0.84, 0.55),  # A0 Helmholtz air cavity (anti-phase to T1,1)
-            (194.0, 14.5, 1.78,  1.00,  0.92, 0.22),  # T(1,1) main spruce top monopole (deep wood bloom!)
-            (248.0, 13.0, 1.30, -0.86, -0.94, 0.48),  # B1 back plate coupling
-            (350.0, 13.5, 0.96,  0.76, -0.72, 0.40),  # T(2,1) cross-dipole (3D stereo body!)
-            (426.0, 12.2, 0.98, -0.70,  0.80, 0.35),  # T(1,2) longitudinal dipole
-            (500.0, 11.5, 0.88,  0.82,  0.60, 0.30),  # Ring mode
-            (582.0, 11.0, 0.82, -0.62,  0.76, 0.38),  # T(3,1)
-            (662.0, 10.5, 0.78,  0.70, -0.64, 0.32),  # Upper bout coupling
-            (746.0, 10.0, 0.75, -0.64, -0.62, 0.28),
+            (98.0,  14.5, 1.85, -1.00, -0.88, 0.52),  # A0 Helmholtz air cavity (anti-phase to T1,1 -> creates real A0/T1,1 notch!)
+            (192.0, 18.5, 2.05,  1.00,  0.94, 0.20),  # T(1,1) main Sitka spruce top monopole
+            (250.0, 15.5, 1.42, -0.88, -0.94, 0.44),  # B1 back plate coupling
+            (356.0, 15.0, 0.82,  0.76, -0.68, 0.38),  # T(2,1) cross-dipole (3D stereo wood body)
+            (434.0, 14.0, 1.05, -0.72,  0.80, 0.32),  # T(1,2) longitudinal dipole
+            (516.0, 13.0, 0.84,  0.82,  0.64, 0.28),  # Ring mode
+            (602.0, 12.2, 0.86, -0.64,  0.76, 0.34),  # T(3,1)
+            (688.0, 11.5, 0.82,  0.72, -0.62, 0.30),  # Upper bout coupling
+            (762.0, 11.0, 0.78, -0.66, -0.60, 0.26),
         ]
     elif kind == "steel_fingerstyle":
-        # Yamaha FSX5-inspired A.R.E. Sitka Spruce + Solid Mahogany Concert Body:
-        # Tight punchy 102 Hz A0, resonant 204 Hz / 262 Hz singing mahogany/spruce midrange bloom!
+        # Yamaha FSX5 / OM-28 Concert Body: tight 103 Hz A0, resonant 200 Hz T(1,1), singing mahogany wood formants!
         low_modes = [
-            (102.0, 10.8, 1.36, -0.96, -0.84, 0.50),  # A0 concert cavity
-            (204.0, 15.5, 1.82,  1.00,  0.94, 0.20),  # T(1,1) A.R.E. Sitka spruce top bloom
-            (262.0, 13.5, 1.36, -0.84, -0.94, 0.44),  # B1 solid mahogany back mode
-            (372.0, 13.8, 1.02,  0.78, -0.74, 0.38),  # T(2,1)
-            (452.0, 12.6, 1.02, -0.72,  0.82, 0.32),  # T(1,2)
-            (534.0, 11.8, 0.92,  0.80,  0.62, 0.28),
-            (620.0, 11.2, 0.84, -0.64,  0.76, 0.34),
-            (708.0, 10.6, 0.80,  0.70, -0.66, 0.30),
+            (103.0, 15.0, 1.72, -0.98, -0.86, 0.48),  # A0 concert cavity
+            (200.0, 19.5, 2.10,  1.00,  0.95, 0.18),  # T(1,1) A.R.E. Sitka spruce top bloom
+            (262.0, 16.0, 1.48, -0.86, -0.94, 0.42),  # B1 solid mahogany back mode
+            (374.0, 15.2, 0.86,  0.78, -0.70, 0.36),  # T(2,1)
+            (456.0, 14.2, 1.08, -0.74,  0.82, 0.30),  # T(1,2)
+            (542.0, 13.0, 0.92,  0.80,  0.64, 0.26),
+            (632.0, 12.2, 0.88, -0.66,  0.76, 0.32),
+            (718.0, 11.5, 0.84,  0.70, -0.64, 0.28),
         ]
     else:  # steel_bright_pick
         low_modes = [
-            (99.0,   9.8, 1.28, -0.94, -0.80, 0.52),
-            (196.0, 13.2, 1.56,  0.98,  0.88, 0.20),
-            (252.0, 12.0, 1.18, -0.80, -0.90, 0.45),
-            (358.0, 12.4, 0.90,  0.74, -0.70, 0.36),
-            (438.0, 11.5, 0.92, -0.68,  0.78, 0.32),
-            (518.0, 10.8, 0.84,  0.78,  0.60, 0.28),
-            (604.0, 10.2, 0.78, -0.62,  0.74, 0.34),
-            (692.0,  9.8, 0.74,  0.68, -0.62, 0.28),
+            (99.0,  13.5, 1.56, -0.94, -0.82, 0.50),
+            (195.0, 16.5, 1.82,  0.98,  0.90, 0.18),
+            (254.0, 14.5, 1.30, -0.82, -0.90, 0.42),
+            (360.0, 14.0, 0.84,  0.74, -0.68, 0.34),
+            (442.0, 13.0, 0.98, -0.68,  0.78, 0.30),
+            (524.0, 12.0, 0.86,  0.78,  0.62, 0.26),
+            (612.0, 11.2, 0.82, -0.62,  0.74, 0.32),
+            (700.0, 10.8, 0.78,  0.68, -0.62, 0.26),
         ]
 
     # 2. High-density spruce/mahogany/rosewood plate modal field (760 Hz .. 11,500 Hz, ~400 overlapping modes)
@@ -137,7 +138,8 @@ def synthesize_body_ir(kind: str, seed: int) -> tuple[list[float], list[float]]:
         # Mode overlap factor: bandwidth = freq / Q; scale so incoherent sum of overlapping modes tracks env_g!
         bw_hz = freq / q
         overlap = max(1.0, bw_hz / step_hz)
-        amp = env_g / math.sqrt(overlap) * rng.uniform(0.60, 1.35) * 0.92
+        # Authentic acoustic plate uneven formant variance (real spruce bracing creates +/-5 dB organic peaks/valleys!)
+        amp = env_g / math.sqrt(overlap) * rng.uniform(0.38, 1.72) * 0.94
 
         # Spatial dual-mic coupling (phase-coherent in HF so Side never exceeds Mid -> zero phasey headphone buzz!):
         # Left = lower-bout/soundhole condenser (warmer), Right = 12th-fret condenser (crisper, tight 0.04 ms ITD)
@@ -176,28 +178,26 @@ def synthesize_body_ir(kind: str, seed: int) -> tuple[list[float], list[float]]:
             env = math.exp(-sigma * k)
             ir_r[n] += scale_r * env * math.sin(w * k + phi_r)
 
-    # 3. Direct bridge-plate / saddle wooden transient (tight 2-sample ITD stays phase-coherent up to 12 kHz!)
-    direct_gain = {"steel_dreadnought": 0.082, "steel_fingerstyle": 0.078, "steel_bright_pick": 0.095}[kind]
+    # 3. Direct bridge-plate / saddle wooden transient (crisp tactile spruce knock + 2-sample ITD)
+    direct_gain = {"steel_dreadnought": 0.105, "steel_fingerstyle": 0.108, "steel_bright_pick": 0.118}[kind]
     for n in range(48):
         t_ms = n / (SR * 0.001)
-        pulse = (t_ms / 0.09) * math.exp(1.0 - t_ms / 0.09) * math.exp(-t_ms / 0.34)
+        pulse = (t_ms / 0.08) * math.exp(1.0 - t_ms / 0.08) * math.exp(-t_ms / 0.30)
         ir_l[n] += direct_gain * pulse * 0.96
         if n + 2 < IR_LEN:
-            ir_r[n + 2] += direct_gain * pulse * 0.93
+            ir_r[n + 2] += direct_gain * pulse * 0.94
 
-    # 4. Warm low-passed wood-cabinet body bloom only (NO raw HF slap-echo copies that cause granular strum noise!
-    # Smooth room ambience is handled cleanly by the diffused modulated 4ch Hadamard FDN in BodyConvolver.)
-    # Apply gentle time-varying lowpass darkening on the tail (> 3.5 ms) matching real spruce/mahogany wood radiation.
-    a_tail = math.exp(-2.0 * math.pi * 1150.0 / SR)
+    # 4. Warm low-passed wood-cabinet body bloom only (NO raw HF slap-echo copies!)
+    # Smooth time-varying darkening after 4.5 ms lets crisp 2.5-6 kHz bridge snap shine cleanly!
+    a_tail = math.exp(-2.0 * math.pi * 1350.0 / SR)
     st_l = 0.0
     st_r = 0.0
     for n in range(IR_LEN):
         st_l = (1.0 - a_tail) * ir_l[n] + a_tail * st_l
         st_r = (1.0 - a_tail) * ir_r[n] + a_tail * st_r
-        # Blend smoothly from crisp full-band wood attack (0..3.5 ms) -> pure warm wood body resonance (>12 ms)
         t_ms = n / (SR * 0.001)
-        if t_ms > 3.5:
-            blend = min(1.0, (t_ms - 3.5) / 8.5)
+        if t_ms > 4.5:
+            blend = min(1.0, (t_ms - 4.5) / 9.5)
             ir_l[n] = ir_l[n] * (1.0 - blend) + st_l * blend
             ir_r[n] = ir_r[n] * (1.0 - blend) + st_r * blend
 
@@ -242,16 +242,17 @@ def synthesize_body_ir(kind: str, seed: int) -> tuple[list[float], list[float]]:
     raw_mag = [0.5 * (abs(hl[k]) + abs(hr[k])) for k in range(half_n + 1)]
     freqs = [k * SR / IR_LEN for k in range(half_n + 1)]
 
-    # Smooth macro envelope (0.45-octave Gaussian window) so fine wood modes survive intact
+    # Wide 0.95-octave macro envelope calibration: locks overall tonal balance while PRESERVING
+    # 100% of the authentic +/-8 dB spruce/mahogany body resonances and A0/T(1,1) anti-resonance notches!
     smooth_mag = [0.0] * (half_n + 1)
     for k in range(1, half_n + 1):
         fc = freqs[k]
-        lo = max(1, int(fc * 0.65 * IR_LEN / SR))
-        hi = min(half_n, int(fc * 1.55 * IR_LEN / SR))
+        lo = max(1, int(fc * 0.45 * IR_LEN / SR))
+        hi = min(half_n, int(fc * 2.15 * IR_LEN / SR))
         num = 0.0
         den = 0.0
         for m in range(lo, hi + 1):
-            d = math.log2(freqs[m] / fc) / 0.36
+            d = math.log2(freqs[m] / fc) / 0.72
             w = math.exp(-0.5 * d * d)
             num += w * raw_mag[m] * raw_mag[m]
             den += w

@@ -624,34 +624,38 @@ impl PhysicalString {
         let vel_bright = clamp(eff_vel * eff_vel * 0.70 + eff_vel * 0.30, 0.05, 1.0);
         let eff_hardness = clamp(p.pick_hardness * (0.35 + 0.80 * eff_vel), 0.0, 1.0);
 
-        // String-gauge-scaled pluck slip duration: thin plain steel strings (1-2) slip off finger/pick
-        // much faster (0.55-1.15 ms) than thick wound bass strings (1.2-2.2 ms), giving authentic plucked
-        // guitar harmonic richness (H2-H6) instead of a smooth felt-hammer piano tone!
-        let gauge_pulse_scale = 0.52 + 0.52 * str_prof.wound_factor;
+        // String-gauge-scaled pluck slip duration with subtle per-note human micro-variation:
+        // Thin plain steel strings (1-2) slip off finger/pick in 0.42-0.95 ms (crisp metallic steel bite!),
+        // while thick wound bass strings (3-6) release in warm 1.1-2.1 ms.
+        let pulse_jitter = 1.0 + rng.next_bipolar() * 0.09;
+        let gauge_pulse_scale = (0.42 + 0.58 * str_prof.wound_factor) * pulse_jitter;
         let pick_ms = (exc_prof.pick_pulse_ms_soft
             + (exc_prof.pick_pulse_ms_hard - exc_prof.pick_pulse_ms_soft) * eff_hardness)
             * gauge_pulse_scale;
-        let finger_ms = exc_prof.finger_pulse_ms * (0.48 + 0.50 * str_prof.wound_factor);
+        let finger_ms = exc_prof.finger_pulse_ms * (0.40 + 0.54 * str_prof.wound_factor) * pulse_jitter;
         let pulse_ms = pick_ms * (1.0 - finger_amt) + finger_ms * finger_amt;
 
-        let pick_lpf = (exc_prof.pick_lpf_hz_soft * 0.78)
-            + (exc_prof.pick_lpf_hz_hard * 0.92 - exc_prof.pick_lpf_hz_soft * 0.78)
+        let pick_lpf = (exc_prof.pick_lpf_hz_soft * 0.85)
+            + (exc_prof.pick_lpf_hz_hard * 1.02 - exc_prof.pick_lpf_hz_soft * 0.85)
                 * clamp(eff_hardness * vel_bright, 0.0, 1.0);
-        let fret_warmth = 1.0 - clamp((new_fret as f32) * 0.006, 0.0, 0.09);
+        let fret_warmth = 1.0 - clamp((new_fret as f32) * 0.005, 0.0, 0.08);
+        let plain_sparkle = 1.0 + (1.0 - str_prof.wound_factor) * 0.22;
         let lpf_hz = (pick_lpf * (1.0 - finger_amt)
-            + (exc_prof.finger_lpf_hz * (0.95 + 1.05 * vel_bright)) * finger_amt)
-            * fret_warmth;
+            + (exc_prof.finger_lpf_hz * (1.05 + 1.15 * vel_bright)) * finger_amt)
+            * fret_warmth
+            * plain_sparkle;
 
-        // Polarization split: Down leans vertical (stronger attack), Up leans slightly more horizontal
+        // Polarization split with slight organic per-note attack-angle variation
         let mut y_ratio = match p.pick_direction {
             PickDirection::Up => exc_prof.up_pol_y_ratio,
-            PickDirection::Thumb => 0.74,
-            PickDirection::Finger => 0.62,
+            PickDirection::Thumb => 0.72,
+            PickDirection::Finger => 0.60,
             _ => exc_prof.down_pol_y_ratio,
         };
         if p.articulation == Articulation::Harmonic {
             y_ratio = 0.60;
         }
+        y_ratio = clamp(y_ratio + rng.next_bipolar() * 0.045, 0.35, 0.88);
         let x_ratio = 1.0 - y_ratio;
 
         // Base excitation energy (nonlinearly mapped from velocity; compensates finger softness for balanced loudness)
@@ -677,30 +681,32 @@ impl PhysicalString {
             self.comb_flush_samples = 0;
             self.pending_body_tap += 0.16 * eff_vel;
         } else {
-            // Adjust pick position slightly for Up strokes (usually slightly closer to bridge/higher strings)
+            // Adjust pick position slightly for Up strokes + subtle organic human pick-point micro-variation
             let dir_pos_offset = if p.pick_direction == PickDirection::Up {
                 -0.025
             } else {
                 0.0
             };
-            self.exc_pick_pos = clamp(p.pick_position + dir_pos_offset, 0.05, 0.50);
-            self.exc_total_samples = ((self.sample_rate * pulse_ms * 0.001) as u32).clamp(12, 400);
+            let pos_jitter = rng.next_bipolar() * 0.013;
+            self.exc_pick_pos = clamp(p.pick_position + dir_pos_offset + pos_jitter, 0.05, 0.50);
+            self.exc_total_samples = ((self.sample_rate * pulse_ms * 0.001) as u32).clamp(10, 400);
             self.exc_pos = 0;
             self.exc_amp_y = vel_gain * y_ratio * 0.96;
             self.exc_amp_x = vel_gain * x_ratio * 0.96;
             self.exc_lpf_a = one_pole_coeff(lpf_hz, self.sample_rate);
 
-            // Pick scrape noise ratio (scales super-linearly with velocity for crisp loud attacks)
-            let wound_boost = 0.72 + 0.62 * str_prof.wound_factor;
-            let pick_noise_scale = (1.0 - 0.68 * finger_amt) * p.pick_noise * exc_prof.pick_noise_gain;
-            self.exc_noise_gain = pick_noise_scale * wound_boost * (0.20 + 0.80 * eff_hardness) * vel_bright;
-            self.exc_noise_samples = ((self.sample_rate * (0.0016 + 0.0024 * eff_vel)) as u32).clamp(20, 260);
+            // Tactile pick/nail-on-steel micro-scrape (ultra-brief 1.5-3.2 ms transient -> crisp string contact, zero hiss!)
+            let wound_boost = 0.78 + 0.65 * str_prof.wound_factor;
+            let pick_noise_scale = (1.0 - 0.52 * finger_amt) * p.pick_noise * exc_prof.pick_noise_gain;
+            self.exc_noise_gain = pick_noise_scale * wound_boost * (0.28 + 0.72 * eff_hardness) * vel_bright * 1.45;
+            self.exc_noise_samples = ((self.sample_rate * (0.0014 + 0.0018 * eff_vel)) as u32).clamp(18, 200);
             self.exc_noise_total = self.exc_noise_samples.max(1);
 
-            // Fingernail micro-transient when fingerpicking (smooth Hann-windowed tactile release, zero step splash)
+            // Tactile fingernail / pick-edge steel-string release glint (smooth Hann-windowed -> zero step splash!)
+            let contact_amt = 0.32 + 0.68 * finger_amt;
             self.exc_nail_gain =
-                finger_amt * exc_prof.nail_transient_gain * vel_bright * 0.78;
-            self.exc_nail_samples = ((self.sample_rate * 0.00068) as u32).clamp(12, 64);
+                contact_amt * exc_prof.nail_transient_gain * vel_bright * (0.65 + 0.45 * (1.0 - str_prof.wound_factor));
+            self.exc_nail_samples = ((self.sample_rate * (0.00055 + 0.00025 * str_prof.wound_factor)) as u32).clamp(10, 56);
             self.exc_nail_total = self.exc_nail_samples.max(1);
             self.comb_flush_samples = 0;
 
@@ -991,10 +997,12 @@ impl PhysicalString {
         self.hf_smooth_x += (hf_x - self.hf_smooth_x) * hf_slew;
 
         // 2-stage cascaded frequency-selective passive loop LPF (-12 dB/oct per round-trip):
-        // Calibrated (0.35 / 0.30) so warm phosphor-bronze overtones (1.2-4.2 kHz) bloom naturally
-        // like a real studio-miked acoustic guitar while >6 kHz still melts smoothly into warm wood!
-        let hf_stage_y = clamp(self.hf_smooth_y * 0.35, 0.008, 0.48);
-        let hf_stage_x = clamp(self.hf_smooth_x * 0.30, 0.006, 0.48);
+        // Gauge-calibrated: plain steel strings (1-2) hold crisp 3-6 kHz bronze/steel bell clarity (0.25/0.21),
+        // while wound strings (3-6) stay warm and woody (0.34/0.29) with zero harshness!
+        let hf_y_mul = 0.25 + 0.09 * str_prof.wound_factor;
+        let hf_x_mul = 0.21 + 0.08 * str_prof.wound_factor;
+        let hf_stage_y = clamp(self.hf_smooth_y * hf_y_mul, 0.006, 0.46);
+        let hf_stage_x = clamp(self.hf_smooth_x * hf_x_mul, 0.005, 0.46);
 
         // 3-stage cascaded dispersion allpass coefficient c in [-0.22, 0.0] for authentic steel-string inharmonicity
         let disp_c = -clamp(
@@ -1037,8 +1045,8 @@ impl PhysicalString {
             filt_x = self.disp_y1_x[st];
         }
 
-        // Energy-conserving polarization coupling (small Givens rotation approximation)
-        let theta = str_prof.pol_coupling * (0.25 + 1.5 * gp.polarization_coupling);
+        // Energy-conserving polarization coupling (living 3D acoustic steel-string sustain shimmer!)
+        let theta = str_prof.pol_coupling * (0.35 + 1.85 * gp.polarization_coupling);
         let c_rot = 1.0 - 0.5 * theta * theta;
         let s_rot = theta;
         let rot_y = c_rot * filt_y + s_rot * filt_x;
@@ -1098,14 +1106,15 @@ impl PhysicalString {
                 self.exc_air_lp_state *= 0.76;
                 airborne_pick += self.exc_air_lp_state;
             }
-            // Add silky Hann-windowed fingernail micro-transient (zero step discontinuity!)
+            // Add silky Hann-windowed fingernail/pick-edge metallic release glint (zero step discontinuity!)
             if self.exc_nail_samples > 0 {
                 let total = (self.exc_nail_total as f32).max(1.0);
                 let elapsed = total - (self.exc_nail_samples as f32);
                 let u = (elapsed + 0.5) / total;
                 let win = sin_f32(PI * u);
-                let n_phase = TWO_PI * u * 1.5;
-                shaped += sin_f32(n_phase) * win * win * self.exc_nail_gain;
+                // Dual-harmonic glint (2.5-4.8 kHz) mimics steel wire sliding off fingernail/tortoiseshell edge
+                let n_phase = TWO_PI * u * 1.8;
+                shaped += (sin_f32(n_phase) + 0.45 * sin_f32(n_phase * 1.75)) * win * win * self.exc_nail_gain;
                 self.exc_nail_samples -= 1;
             }
 
@@ -1227,8 +1236,10 @@ impl PhysicalString {
             self.quiet_samples = 0;
         }
 
-        // Bridge force: balanced vertical warmth (66%) + singing horizontal wood sustain bloom (34%)
-        let raw_bridge = (next_y * 0.66 + next_x * 0.34) * str_prof.bridge_admittance;
+        // Bridge force: balanced vertical punch (68%) + singing horizontal wood bloom (32%)
+        // + subtle C-infinity spruce bridge-plate 2nd-harmonic warmth on strong attacks (DC-blocked by BodyConvolver)
+        let lin_bridge = (next_y * 0.68 + next_x * 0.32) * str_prof.bridge_admittance;
+        let raw_bridge = lin_bridge + 0.032 * lin_bridge * lin_bridge;
         self.prev_bridge_out = raw_bridge;
         let fade_tail = self.xfade_tail;
         self.xfade_tail *= 0.980;

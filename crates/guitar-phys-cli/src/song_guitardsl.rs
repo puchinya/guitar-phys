@@ -512,19 +512,25 @@ pub fn render_gozen0jino_page(guitardsl_path: &Path, out_dir: &Path, strum_param
                     prev_mel_fret = fret;
                     prev_mel_string = string_num;
 
-                    // Subtle melodic phrase contour: slightly brighter on higher climax pitches & downbeats
-                    let pitch_lift = ((midi - 64) as f32 * 0.008).clamp(-0.04, 0.10);
+                    // Expressive acoustic phrasing contour: musical arch across the bar, melodic climax lift,
+                    // tender off-beat breathing, and laid-back singing lead rubato (+6 ms pocket)
+                    let pitch_lift = ((midi - 66) as f32 * 0.014).clamp(-0.07, 0.14);
+                    let phrase_arch = (std::f32::consts::PI * ((m_beat + 0.35) / 4.2).clamp(0.0, 1.0)).sin();
                     let beat_accent = if (m_beat - m_beat.round()).abs() < 0.05 {
-                        1.04
+                        1.05
                     } else {
-                        0.95
+                        0.91
                     };
-                    let mel_vel = ((dyn_vel * 0.92 + 0.08 + pitch_lift)
+                    let climax_boost = if mn.beats >= 0.95 { 1.07 } else { 1.0 };
+                    let mel_vel = ((dyn_vel * 0.86 + 0.06 + pitch_lift + phrase_arch * 0.07)
                         * beat_accent
-                        * (1.0 + rng.next_bipolar() * 0.035))
-                        .clamp(0.42, 0.98);
+                        * climax_boost
+                        * (1.0 + rng.next_bipolar() * 0.055))
+                        .clamp(0.40, 0.98);
 
-                    let jitter = rng.next_bipolar() * 0.0025;
+                    // Organic singing lead timing pocket (slightly laid-back on held notes, breathing on 8ths)
+                    let pocket_sec = if mn.beats >= 0.95 { 0.008 } else { 0.004 };
+                    let jitter = pocket_sec + rng.next_bipolar() * 0.0055;
                     let dir = if mel_pick_alt {
                         PickDirection::Up
                     } else {
@@ -583,15 +589,45 @@ pub fn render_gozen0jino_page(guitardsl_path: &Path, out_dir: &Path, strum_param
                         Articulation::Normal
                     };
 
-                    let id = lead_tl.note(
-                        (note_t + jitter).max(0.0),
-                        Some((dur_sec * gate).max(0.06)),
-                        string_num,
-                        fret,
-                        mel_vel,
-                        art,
-                        dir,
-                    );
+                    // Subtle idiomatic 2-fret acoustic grace slide-in on expressive held climax notes
+                    // (e.g. leaping up onto a high quarter note at fret >= 5) -> unmistakable human guitar feel!
+                    let do_grace_slide = art == Articulation::Normal
+                        && mn.beats >= 0.95
+                        && fret >= 5
+                        && fret_delta >= 2
+                        && (m_idx % 2 == 1);
+                    let note_start = (note_t + jitter).max(0.0);
+                    let id = if do_grace_slide {
+                        let grace_start = (note_start - 0.044).max(0.0);
+                        let _g = lead_tl.note(
+                            grace_start,
+                            None,
+                            string_num,
+                            fret - 2,
+                            (mel_vel * 0.72).clamp(0.38, 0.90),
+                            Articulation::Normal,
+                            dir,
+                        );
+                        lead_tl.note(
+                            note_start,
+                            Some((dur_sec * gate).max(0.06)),
+                            string_num,
+                            fret,
+                            mel_vel,
+                            Articulation::Slide,
+                            dir,
+                        )
+                    } else {
+                        lead_tl.note(
+                            note_start,
+                            Some((dur_sec * gate).max(0.06)),
+                            string_num,
+                            fret,
+                            mel_vel,
+                            art,
+                            dir,
+                        )
+                    };
 
                     // Add gentle acoustic vibrato on held quarter/half melody notes
                     if mn.beats >= 0.95 && dur_sec >= 0.36 {

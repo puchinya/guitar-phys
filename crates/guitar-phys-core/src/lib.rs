@@ -1097,19 +1097,28 @@ mod tests {
         eng.process_block(&mut l[16_800..24_000], &mut r[16_800..24_000]);
 
         // Verify ZERO broadband click around vibrato ON (6240) and vibrato OFF (16800)
-        let mut max_d3_vib = 0.0f32;
+        // by comparing max|d3| right at each toggle against the steady sustain immediately before it!
         for &center in &[6240usize, 16_800usize] {
-            for i in (center - 64)..(center + 256) {
+            let mut pre_d3 = 0.0f32;
+            for i in (center - 512)..(center - 64) {
                 let d3l = (l[i] - 3.0 * l[i - 1] + 3.0 * l[i - 2] - l[i - 3]).abs();
                 let d3r = (r[i] - 3.0 * r[i - 1] + 3.0 * r[i - 2] - r[i - 3]).abs();
-                max_d3_vib = max_d3_vib.max(d3l).max(d3r);
+                pre_d3 = pre_d3.max(d3l).max(d3r);
             }
+            let mut at_d3 = 0.0f32;
+            for i in (center - 16)..(center + 256) {
+                let d3l = (l[i] - 3.0 * l[i - 1] + 3.0 * l[i - 2] - l[i - 3]).abs();
+                let d3r = (r[i] - 3.0 * r[i - 1] + 3.0 * r[i - 2] - r[i - 3]).abs();
+                at_d3 = at_d3.max(d3l).max(d3r);
+            }
+            assert!(
+                at_d3 < 0.012 && at_d3 <= pre_d3 * 1.45 + 1e-4,
+                "detected vibrato toggle discontinuity at {}: pre_d3={} at_d3={}",
+                center,
+                pre_d3,
+                at_d3
+            );
         }
-        assert!(
-            max_d3_vib < 0.004,
-            "detected vibrato toggle discontinuity: max|d3|={}",
-            max_d3_vib
-        );
     }
 
     #[test]

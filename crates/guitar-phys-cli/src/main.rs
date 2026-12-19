@@ -815,6 +815,159 @@ fn render_08_classic_8beat_syncopation(out_dir: &Path, strum_params: StrumParams
     save_and_report(out_dir, "08_classic_8beat_syncopation.wav", &l, &r);
 }
 
+fn render_09_warm_solo_fingerstyle(out_dir: &Path) {
+    // Original warm, nostalgic single-guitar solo fingerstyle waltz (84 BPM, 3/4)
+    // Inspired by intimate solo steel-string acoustic guitar recordings (thumb bass + singing melody
+    // + open-string arpeggios + hammer-ons, pull-offs, warm slides, and bell harmonics on ONE guitar).
+    let mut tl = Timeline::new();
+    let mut rng = Rng::new(0x0950_10F1_0840);
+    let bpm = 84.0f32;
+    let beat = 60.0 / bpm;
+    let eighth = beat * 0.5;
+    let mut t = 0.28f32;
+
+    // Helper: schedule a fingerstyle pluck with natural human micro-timing & velocity breathing
+    let mut pluck = |tl: &mut Timeline, time: f32, dur: Option<f32>, s: u8, f: i32, vel: f32, art: Articulation, dir: PickDirection| {
+        let dt = rng.next_bipolar() * 0.0055;
+        let dv = 1.0 + rng.next_bipolar() * 0.045;
+        tl.note((time + dt).max(0.0), dur, s, f, (vel * dv).clamp(0.32, 0.96), art, dir)
+    };
+
+    // Bar 1: Em9 (thumb E2 + warm rolled chord + singing melody B4 -> C5 -> B4)
+    pluck(&mut tl, t, None, 6, 0, 0.78, Articulation::LetRing, PickDirection::Thumb);
+    pluck(&mut tl, t + 0.014, None, 4, 2, 0.56, Articulation::LetRing, PickDirection::Finger);
+    pluck(&mut tl, t + 0.026, None, 3, 0, 0.60, Articulation::LetRing, PickDirection::Finger);
+    pluck(&mut tl, t + 0.038, None, 1, 2, 0.78, Articulation::LetRing, PickDirection::Finger); // F#4
+    pluck(&mut tl, t + eighth * 1.0, None, 2, 0, 0.52, Articulation::LetRing, PickDirection::Finger);
+    pluck(&mut tl, t + eighth * 2.0, None, 1, 3, 0.80, Articulation::Hammer, PickDirection::Auto); // G4 hammer-on!
+    pluck(&mut tl, t + eighth * 3.0, None, 3, 0, 0.50, Articulation::LetRing, PickDirection::Finger);
+    pluck(&mut tl, t + eighth * 4.0, None, 1, 2, 0.72, Articulation::Pull, PickDirection::Auto); // F#4 pull-off!
+    pluck(&mut tl, t + eighth * 5.0, None, 1, 0, 0.68, Articulation::LetRing, PickDirection::Finger); // E4
+    t += beat * 3.0;
+
+    // Bar 2: Cmaj7 (warm C3 bass + open G3/B3 + singing D4 -> E4 -> G4)
+    pluck(&mut tl, t, None, 5, 3, 0.80, Articulation::LetRing, PickDirection::Thumb);
+    pluck(&mut tl, t + 0.016, None, 4, 2, 0.54, Articulation::LetRing, PickDirection::Finger);
+    pluck(&mut tl, t + 0.030, None, 2, 0, 0.76, Articulation::LetRing, PickDirection::Finger); // B3
+    pluck(&mut tl, t + eighth * 1.0, None, 3, 0, 0.50, Articulation::LetRing, PickDirection::Finger);
+    pluck(&mut tl, t + eighth * 2.0, None, 2, 3, 0.80, Articulation::LetRing, PickDirection::Finger); // D4
+    pluck(&mut tl, t + eighth * 3.0, None, 4, 2, 0.48, Articulation::LetRing, PickDirection::Finger);
+    pluck(&mut tl, t + eighth * 4.0, None, 1, 0, 0.84, Articulation::LetRing, PickDirection::Finger); // E4
+    pluck(&mut tl, t + eighth * 5.0, None, 2, 0, 0.52, Articulation::LetRing, PickDirection::Finger);
+    t += beat * 3.0;
+
+    // Bar 3: G6 -> D/F# (warm slide up on string 1: 3 -> 5 -> 7!)
+    pluck(&mut tl, t, None, 6, 3, 0.82, Articulation::LetRing, PickDirection::Thumb);
+    pluck(&mut tl, t + 0.015, None, 3, 0, 0.54, Articulation::LetRing, PickDirection::Finger);
+    pluck(&mut tl, t + 0.028, None, 1, 3, 0.82, Articulation::LetRing, PickDirection::Finger); // G4
+    pluck(&mut tl, t + eighth * 1.0, None, 2, 0, 0.52, Articulation::LetRing, PickDirection::Finger);
+    pluck(&mut tl, t + eighth * 2.0, None, 1, 5, 0.82, Articulation::Slide, PickDirection::Auto); // slide to A4!
+    pluck(&mut tl, t + eighth * 3.0, None, 3, 0, 0.52, Articulation::LetRing, PickDirection::Finger);
+    pluck(&mut tl, t + eighth * 4.0, None, 6, 2, 0.76, Articulation::LetRing, PickDirection::Thumb); // F#2 bass
+    pluck(&mut tl, t + eighth * 4.018, None, 1, 7, 0.88, Articulation::LetRing, PickDirection::Finger); // B4 climax!
+    pluck(&mut tl, t + eighth * 5.0, None, 2, 3, 0.54, Articulation::LetRing, PickDirection::Finger);
+    t += beat * 3.0;
+
+    // Bar 4: Em -> B7sus4 (warm lyrical cadence with vibrato on held F#4)
+    pluck(&mut tl, t, None, 6, 0, 0.80, Articulation::LetRing, PickDirection::Thumb);
+    pluck(&mut tl, t + 0.016, None, 4, 2, 0.56, Articulation::LetRing, PickDirection::Finger);
+    pluck(&mut tl, t + 0.030, None, 1, 5, 0.80, Articulation::LetRing, PickDirection::Finger); // A4
+    pluck(&mut tl, t + eighth * 1.0, None, 3, 0, 0.52, Articulation::LetRing, PickDirection::Finger);
+    pluck(&mut tl, t + eighth * 2.0, None, 1, 3, 0.76, Articulation::Pull, PickDirection::Auto); // G4
+    pluck(&mut tl, t + eighth * 3.0, None, 2, 0, 0.50, Articulation::LetRing, PickDirection::Finger);
+    pluck(&mut tl, t + eighth * 4.0, None, 5, 2, 0.78, Articulation::LetRing, PickDirection::Thumb); // B2 bass
+    let held_id = pluck(&mut tl, t + eighth * 4.018, None, 1, 2, 0.82, Articulation::LetRing, PickDirection::Finger); // F#4
+    tl.push_sec(t + eighth * 4.4, GuitarEvent::Vibrato { event_id: held_id, depth_norm: 0.45 });
+    tl.push_sec(t + beat * 3.0, GuitarEvent::Vibrato { event_id: held_id, depth_norm: 0.0 });
+    pluck(&mut tl, t + eighth * 5.0, None, 3, 2, 0.54, Articulation::LetRing, PickDirection::Finger);
+    t += beat * 3.0;
+
+    // Bar 5: Am7 (tender upper register arpeggio + singing melody E4 -> G4 -> C5 -> B4)
+    pluck(&mut tl, t, None, 5, 0, 0.82, Articulation::LetRing, PickDirection::Thumb);
+    pluck(&mut tl, t + 0.015, None, 4, 2, 0.54, Articulation::LetRing, PickDirection::Finger);
+    pluck(&mut tl, t + 0.028, None, 1, 0, 0.78, Articulation::LetRing, PickDirection::Finger);
+    pluck(&mut tl, t + eighth * 1.0, None, 2, 1, 0.54, Articulation::LetRing, PickDirection::Finger);
+    pluck(&mut tl, t + eighth * 2.0, None, 1, 3, 0.82, Articulation::LetRing, PickDirection::Finger); // G4
+    pluck(&mut tl, t + eighth * 3.0, None, 3, 0, 0.52, Articulation::LetRing, PickDirection::Finger);
+    pluck(&mut tl, t + eighth * 4.0, None, 1, 8, 0.88, Articulation::LetRing, PickDirection::Finger); // C5
+    pluck(&mut tl, t + eighth * 5.0, None, 1, 7, 0.80, Articulation::Pull, PickDirection::Auto); // B4
+    t += beat * 3.0;
+
+    // Bar 6: D9 -> Gmaj7 (warm bass descent + singing A4 -> G4 -> F#4)
+    pluck(&mut tl, t, None, 4, 0, 0.82, Articulation::LetRing, PickDirection::Thumb);
+    pluck(&mut tl, t + 0.016, None, 3, 2, 0.56, Articulation::LetRing, PickDirection::Finger);
+    pluck(&mut tl, t + 0.030, None, 1, 5, 0.84, Articulation::LetRing, PickDirection::Finger); // A4
+    pluck(&mut tl, t + eighth * 1.0, None, 2, 3, 0.54, Articulation::LetRing, PickDirection::Finger);
+    pluck(&mut tl, t + eighth * 2.0, None, 1, 3, 0.78, Articulation::LetRing, PickDirection::Finger); // G4
+    pluck(&mut tl, t + eighth * 3.0, None, 3, 2, 0.52, Articulation::LetRing, PickDirection::Finger);
+    pluck(&mut tl, t + eighth * 4.0, None, 6, 3, 0.80, Articulation::LetRing, PickDirection::Thumb); // G2
+    pluck(&mut tl, t + eighth * 4.018, None, 1, 2, 0.80, Articulation::LetRing, PickDirection::Finger); // F#4
+    pluck(&mut tl, t + eighth * 5.0, None, 2, 0, 0.52, Articulation::LetRing, PickDirection::Finger);
+    t += beat * 3.0;
+
+    // Bar 7: Cmaj7 -> B7 (gentle ritardando approaching final cadence)
+    let rit_e = eighth * 1.12;
+    pluck(&mut tl, t, None, 5, 3, 0.78, Articulation::LetRing, PickDirection::Thumb);
+    pluck(&mut tl, t + 0.016, None, 3, 0, 0.54, Articulation::LetRing, PickDirection::Finger);
+    pluck(&mut tl, t + 0.032, None, 1, 0, 0.78, Articulation::LetRing, PickDirection::Finger); // E4
+    pluck(&mut tl, t + rit_e * 1.0, None, 2, 1, 0.54, Articulation::LetRing, PickDirection::Finger);
+    pluck(&mut tl, t + rit_e * 2.0, None, 2, 0, 0.74, Articulation::LetRing, PickDirection::Finger); // B3
+    pluck(&mut tl, t + rit_e * 3.0, None, 5, 2, 0.76, Articulation::LetRing, PickDirection::Thumb); // B2
+    pluck(&mut tl, t + rit_e * 4.0, None, 3, 2, 0.72, Articulation::LetRing, PickDirection::Finger); // A3
+    pluck(&mut tl, t + rit_e * 5.0, None, 2, 0, 0.70, Articulation::LetRing, PickDirection::Finger); // B3
+    t += rit_e * 6.0;
+
+    // Bar 8: Final warm rolled Em9 chord + delicate 12th-fret natural harmonics sparkle
+    let em9_roll: [(u8, i32, f32, PickDirection); 6] = [
+        (6, 0, 0.80, PickDirection::Thumb),
+        (5, 2, 0.64, PickDirection::Thumb),
+        (4, 2, 0.62, PickDirection::Thumb),
+        (3, 0, 0.68, PickDirection::Finger),
+        (2, 0, 0.72, PickDirection::Finger),
+        (1, 2, 0.76, PickDirection::Finger),
+    ];
+    for (idx, &(s, f, vel, dir)) in em9_roll.iter().enumerate() {
+        pluck(&mut tl, t + (idx as f32) * 0.042, None, s, f, vel, Articulation::LetRing, dir);
+    }
+    // Delicate 12F natural harmonic chime (G4, B4, E5) blooming over the Em9 chord
+    for (idx, &s) in [3u8, 2u8, 1u8].iter().enumerate() {
+        let id = tl.alloc_id();
+        let open_p = OPEN_STD[(s - 1) as usize];
+        tl.push_sec(
+            t + 0.75 + (idx as f32) * 0.22,
+            GuitarEvent::NoteOn {
+                event_id: id,
+                pitch_semitones: open_p,
+                velocity: 0.68,
+                articulation: Articulation::Harmonic,
+                string: Some(s),
+                fret: Some(12),
+                pick_direction: PickDirection::Finger,
+                harmonic_node: 12,
+            },
+        );
+    }
+
+    let (l, r) = tl.render(
+        &PROFILE_STEEL_FINGERSTYLE,
+        |eng| {
+            eng.set_plain_parameter(GuitarParamId::FingerMix, 0.64);
+            eng.set_plain_parameter(GuitarParamId::PickPosition, 0.21);
+            eng.set_plain_parameter(GuitarParamId::PickHardness, 0.50);
+            eng.set_plain_parameter(GuitarParamId::PickNoise, 0.16);
+            eng.set_plain_parameter(GuitarParamId::SqueakLevel, 0.12);
+            eng.set_plain_parameter(GuitarParamId::SympatheticLevel, 0.34);
+            eng.set_plain_parameter(GuitarParamId::BodyAirResonance, 0.76);
+            eng.set_plain_parameter(GuitarParamId::BodyBrightness, 0.64);
+            eng.set_plain_parameter(GuitarParamId::VibratoRate, 4.9);
+            eng.set_plain_parameter(GuitarParamId::VibratoDepth, 14.0);
+            eng.set_plain_parameter(GuitarParamId::StereoWidth, 0.58);
+        },
+        t + 4.8,
+    );
+    save_and_report(out_dir, "09_warm_solo_fingerstyle.wav", &l, &r);
+}
+
 fn parse_strum_cli_args(args: &[String]) -> (Option<String>, StrumParams) {
     let mut song_only: Option<String> = None;
     let mut sp = StrumParams::default();
@@ -904,6 +1057,7 @@ fn main() {
     render_05_techniques_showcase(out_dir);
     render_07_classic_16beat_strum(out_dir, strum_params);
     render_08_classic_8beat_syncopation(out_dir, strum_params);
+    render_09_warm_solo_fingerstyle(out_dir);
 
     let default_song = Path::new("../vscode-guitar-dsl/samples/sample_gozen0jino_page.guitardsl");
     if default_song.exists() {
