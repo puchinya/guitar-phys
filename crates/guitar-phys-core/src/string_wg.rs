@@ -1426,20 +1426,20 @@ impl PhysicalString {
             self.quiet_samples = 0;
         }
 
-        // Smooth, C1-continuous metallic fret-buzz excitation on strong vertical attacks:
-        // Engages only when vertical excursion exceeds string-action clearance (louder on low/wound strings
-        // and high `fret_buzz` settings); band-limited around 2.6 kHz so zero digital aliasing or d3 spikes!
+        // Smooth, C1-continuous metallic fret-buzz excitation on truly hard vertical attacks:
+        // Calibrated so normal mf/f fingerstyle & classical playing stays 100% buzz-free (`clearance >= 0.90`
+        // at default fret_buzz <= 0.22), engaging only on hard ff slams or high `fret_buzz` (low-action) settings.
         let mut buzz_out = 0.0f32;
         if gp.fret_buzz > 0.005 && !self.is_dead_or_brush {
             let clearance = clamp(
-                0.68 - gp.fret_buzz * 0.36 - str_prof.wound_factor * 0.06,
-                0.24,
-                0.80,
+                1.14 - gp.fret_buzz * 0.58 - str_prof.wound_factor * 0.06,
+                0.44,
+                1.18,
             );
             let excess = (-next_y) - clearance;
             let target_buzz = if excess > 0.0 {
                 // C1-smooth quadratic onset above clearance threshold
-                clamp(excess * excess * 3.8 * gp.fret_buzz * (0.55 + 0.65 * str_prof.wound_factor), 0.0, 0.45)
+                clamp(excess * excess * 2.4 * gp.fret_buzz * (0.45 + 0.65 * str_prof.wound_factor), 0.0, 0.32)
             } else {
                 0.0
             };
@@ -1448,16 +1448,16 @@ impl PhysicalString {
 
             if self.buzz_env > 1e-5 {
                 let f_bz = clamp(
-                    2350.0 + 180.0 * (5.0 - self.string_index as f32),
+                    2200.0 + 160.0 * (5.0 - self.string_index as f32),
                     1400.0,
                     self.sample_rate * 0.35,
                 );
-                let r_bz = clamp(exp_f32(-PI * f_bz / (4.2 * self.sample_rate)), 0.0, 0.990);
+                let r_bz = clamp(exp_f32(-PI * f_bz / (3.8 * self.sample_rate)), 0.0, 0.990);
                 let a1_bz = -2.0 * r_bz * cos_f32(TWO_PI * f_bz / self.sample_rate);
                 let a2_bz = r_bz * r_bz;
-                let excite = (rng.next_bipolar() * 0.65 + tanh_f32(next_y * 3.0) * 0.35)
+                let excite = (tanh_f32(next_y * 2.5) * 0.65 + rng.next_bipolar() * 0.35)
                     * self.buzz_env
-                    * 0.14;
+                    * 0.075;
                 let y_bz = (1.0 - r_bz) * (excite - self.buzz_bp_x2)
                     - a1_bz * self.buzz_bp_y1
                     - a2_bz * self.buzz_bp_y2;

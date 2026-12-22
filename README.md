@@ -9,7 +9,9 @@ Physical-modeling 6-string acoustic guitar synthesizer built in `#![no_std]` Rus
 - `crates/guitar-phys-wasm`: Zero-import Core Wasm `cdylib` exporting the 14 `soraoto_plugin_*` ABI entry points.
 - `crates/guitar-phys-cli`: Native 48 kHz stereo WAV renderer (including `.guitardsl` acoustic guitar duo song renderer) for auditioning and acoustic verification.
 - `metadata/`: Canonical `descriptor.json`, `interface.soraoto`, and `presets.json`.
-- `tools/`: Metadata/CBOR/Rust profile generator (`generate_metadata.py`), causal minimum-phase 4096-tap Body IR generator (`generate_body_irs.py`), WASM custom-section embedder (`append_custom_sections.py`), and acoustic metrics analyzer (`analyze_samples.py`).
+- `docs/specs/`: Formal audio engine & ABI specification (`audio-engine-spec.md`).
+- `docs/design/`: Physical-modeling DSP, Body IR pipeline, and WASM runtime design (`dsp-architecture.md`).
+- `tools/`: Metadata/CBOR/Rust profile generator (`generate_metadata.py`), causal minimum-phase 4096-tap Body IR generator (`generate_body_irs.py`), WASM custom-section embedder (`append_custom_sections.py`), and acoustic metrics & noise audit tool (`analyze_samples.py --check`).
 - `tests/wasm/`: Node.js WASM ABI 1.0 conformance & determinism tests.
 
 ## Quick Commands

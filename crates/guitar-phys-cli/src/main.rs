@@ -999,11 +999,15 @@ fn render_10_nylon_classical_etude(out_dir: &Path) {
         (6, 1, (1, 5), (3, 2), (2, 1), (1, 3)), // F: A4 -> G4
         (4, 0, (1, 5), (3, 2), (2, 3), (1, 1)), // Dm: A4 -> F4
         (6, 0, (1, 0), (3, 1), (2, 0), (2, 3)), // E7: E4 -> D4
-        (5, 0, (1, 0), (3, 2), (2, 1), (2, 1)), // Am resolution
+        (5, 0, (1, 0), (3, 2), (2, 1), (2, 0)), // Am cadence: E4 -> B3 -> C4
     ];
 
     for (b_idx, &(bs, bf, t1, ii, im, t2)) in bars.iter().enumerate() {
         let step_t = if b_idx == 7 { eighth * 1.15 } else { eighth };
+        // Clean left-hand bass damping on harmonic bass changes (e.g., Dm -> E7 -> F) so open bass notes never clash
+        if b_idx == 3 || b_idx == 4 || b_idx == 6 || b_idx == 7 {
+            tl.damper((t - 0.018).max(0.0));
+        }
         pluck(&mut tl, t, bs, bf, 0.78, Articulation::LetRing, PickDirection::Thumb);
         pluck(&mut tl, t + 0.010, t1.0, t1.1, 0.80, Articulation::LetRing, PickDirection::Finger);
         pluck(&mut tl, t + step_t * 1.0, ii.0, ii.1, 0.50, Articulation::LetRing, PickDirection::Finger);
@@ -1037,6 +1041,9 @@ fn render_10_nylon_classical_etude(out_dir: &Path) {
             eng.set_plain_parameter(GuitarParamId::PickPosition, 0.28);
             eng.set_plain_parameter(GuitarParamId::PickHardness, 0.34);
             eng.set_plain_parameter(GuitarParamId::PickNoise, 0.10);
+            eng.set_plain_parameter(GuitarParamId::FretBuzz, 0.06);
+            eng.set_plain_parameter(GuitarParamId::SqueakLevel, 0.12);
+            eng.set_plain_parameter(GuitarParamId::StringDamping, 0.28);
             eng.set_plain_parameter(GuitarParamId::Inharmonicity, 0.14);
             eng.set_plain_parameter(GuitarParamId::BodySize, 0.52);
             eng.set_plain_parameter(GuitarParamId::BodyMix, 0.84);

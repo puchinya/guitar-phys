@@ -1,0 +1,142 @@
+# GuitarPhys 音源設計書（物理モデリング・DSP アーキテクチャ）
+
+本書は `GuitarPhys` の内部構成、物理モデリング数理設計、ゼロレイテンシ畳み込み、メタデータ生成パイプライン、および WASM リアルタイム実行最適化の設計を記述する。
+
+---
+
+## 1. ワークスペース構成と責務分離
+
+```text
+crates/
+├── soraoto-plugin-abi/   # #![no_std] ABI 1.0 repr(C) 構造体、決定論的 CBOR コーデック、LIFO 固定アリーナ
+├── guitar-phys-core/     # #![no_std] ABI 非依存の 6 弦物理ギター DSP エンジン (GuitarEngine)
+├── guitar-phys-wasm/     # ゼロインポート Core Wasm cdylib (14 個の soraoto_plugin_* エクスポート)
+└── guitar-phys-cli/      # ネイティブ 48 kHz 16-bit ステレオ WAV レンダラ & .guitardsl デュオ再生
+metadata/                 # 仕様正本 (descriptor.json, interface.soraoto, presets.json)
+tools/                    # コード生成 (generate_metadata.py, generate_body_irs.py), セクション埋込, ノイズ監査
+tests/wasm/               # Node.js WASM ABI 1.0 適合・決定性テスト
+```
+
+- **`guitar-phys-core` は ABI に一切依存しない**：イベントは純粋な Rust Enum（`GuitarEvent`）で受け取り、WASM プラグインとネイティブ CLI・将来の `SuperSynth` の両方から同一 DSP を直接駆動できる。
+- **完全 `#![no_std]`・ヒープ確保ゼロ**：すべての遅延線・FFT バッファ・パラメータ配列を固定長配列で静的に保持し、音声スレッド上の動的メモリ確保を排除している。
+
+---
+
+## 2. 全体 DSP シグナルフロー
+
+```mermaid
+flowchart LR
+    EV["GuitarEvent / StrumPlan"] --> ALLOC["StringAllocator (strict_6string / poly_fallback)"]
+    ALLOC --> STR["6x PhysicalString (Dual-Polarization Waveguide y/x)"]
+    STR -->|"bf[s] (Bridge Force)"| SYMP["Cross-String Bridge Bus (950 Hz LPF, self-excluded)"]
+    SYMP -->|"symp_drive[s]"| STR
+    STR -->|"sum(bf), tilt(bf * pan), sum(tap)"| CONV["BodyConvolver (4096-tap Stereo Body IR)"]
+    CONV -->|"Part 0: SIMD128 FIR + Part 1..31: 256-pt Overlap-Save FFT"| TONE["Dual-Mic Blend + M/S Width + A0 Peaking + 2.1kHz Shelf"]
+    TONE --> FDN["3-Stage Allpass Diffuser + Modulated 4ch Hadamard FDN Room"]
+    FDN --> DC["18 Hz SR-Calibrated DC Blocker"]
+    DC --> OPT["Stereo-Linked True-RMS Optical Leveler (28ms RMS)"]
+    OPT --> CEIL["Wide C1 Soft Ceiling (0.78..0.94)"]
+    CEIL --> OUT["Stereo Output (L, R)"]
+```
+
+---
+
+## 3. 物理弦モデル設計 (`crates/guitar-phys-core/src/string_wg.rs`)
+
+各物理弦（`PhysicalString` × 6）は、表板に垂直な振動（**y 偏波**: 強い初期アタックと速い減衰）と表板に平行な振動（**x 偏波**: 長いサステイン）の **デュアル偏波デジタルウェーブガイド** で構成される。
+
+### 3.1 ループ構成と音程補償
+
+- **リングバッファ**: `WG_BUF_LEN = 4096`（96 kHz で低音 D2 = 73.4 Hz ≈ 1308 サンプルまで余裕をもって収容）。
+- **分数遅延**: 4 点 3 次ラグランジュ補間（`read_lagrange3`）。
+- **2 段周波数選択的ローパスフィルタ**: 1 周あたり -12 dB/oct のパッシブ損失。プレーン弦（1〜2 弦、ナイロン 1〜3 弦）と巻弦で `hf_stage` 係数を分離し、開放弦（ボーンナット: `0.94`）と押弦（金属フレット＋指先肉吸収: `1.03..1.18`）の減衰差を再現する。
+- **3 段カスケード分散オールパスフィルタ**: 弦剛性による倍音非調和性を表現。フレット短縮に伴う物理則 $B \propto 1/L^2$ に基づき、`fret_stiff = clamp(2^(fret / 7.5), 1.0, 3.2)` で高フレットの剛性感をスケールする。
+- **サブセント音程補償**: 2 段 LPF の位相遅延 $\tau_{\text{lp}} = \frac{2 h}{1 - h}$ と 3 段 APF の位相遅延 $\tau_{\text{disp}} = 3 \frac{1 - c}{1 + c}$ を総遅延 $D = f_s / f_0 - \tau_{\text{lp}} - \tau_{\text{disp}}$ から正確に差し引く。
+- **リップルフリー張力ピッチグライド**: 振幅エンベロープを 2 段カスケード 6.5 Hz LPF（24 ms × 24 ms）で平滑化し、$2 f_0$ リップルによる遅延変調 FM バズを完全に排除しつつ強弾き時の自然な音程沈み込みを実現する。
+- **ピッチ正規化偏波結合**: $y/x$ 間のエネルギー保存回転角を $\theta = \mathrm{clamp}(\omega_{\text{pol}} / f_0, 0, 0.008)$ とピッチ反比例で正規化し、高フレット保持音で高速位相打ち消し（うねり爆発）が起きないよう制御する。
+
+### 3.2 モード選択的ボディ連成（A0 / T(1,1) / B1）
+
+弦の基音 $f_0$ または第 2 倍音 $2 f_0$ がボディの主共鳴周波数 $f_m \in \{A_0, T(1,1), B_1\}$（`body_size` でスケール済み）に近接するとき、ローレンツ型結合係数（$Q \approx 8$）により：
+- `t60_y` を最大 ~15〜20% 短縮（ボディへの高速エネルギー放射）
+- `bridge_admittance` をわずかに増加（`1 + 0.35 * body_couple`）
+
+これにより、音階上の全音が均一なシンセ的減衰になるのを防ぎ、生アコースティックギター特有の音高ごとの鳴りムラを再現する。
+
+### 3.3 励振（ピッキング・指弾き・再ストローク・ノイズ）設計
+
+- **スリップ・リリース速度パルス**: 前半 84% をエルミート曲線（$u^2(3-2u)$）で張力蓄積し後半 16% で急速に離弦する非対称パルス。ゲージ（`wound_factor`）とベロシティ、人間的ジッタ（±9%）で幅をスケーリングし、面積正規化で指弾き／ハードピックの音圧差を抑える。
+- **動的ピッキング位置コムフィルタ**: $e_{\text{comb}}[n] = e[n] - \alpha_{\text{comb}} e[n - \beta D]$。接触幅が狭いハードピックほど深く（`0.93`）、幅広の指の腹ほど浅く（`0.68`）、ハーモニクスでは開放的（`0.58`）に動的制御する。
+- **ゼロクリック再ピッキング（`repluck_damp`）**:
+  - 同一フレット再ストローク時は、ディレイライン内に矩形ノッチを作らないよう `damp_waveguide_uniform(0.46)` で全アクティブ長を均一減衰させ、減衰差分を `xfade_tail` へ逃がして段差クリックをゼロ化する。同時に `repluck_damp_samples`（0.6〜2.4 ms）の間だけ Hann 窓付きピック接触ブラシ音を鳴らしてから新パルスを発射する。
+  - フレット変更時は `xfade_tail += prev_bridge_out` の後にウェーブガイドをクリアし、旧音高の残留ゴーストを断つ。
+- **フレットビビり（`fret_buzz`）**: 垂直変位 `-next_y` がクリアランス閾値を超えたときのみ $C^1$ 連続な 2 次立ち上がり（`excess^2`）でエンベロープを駆動し、2.3〜3.2 kHz 共振バンドパスフィルタ経由で金属接触バーストを生成する。
+- **帯域制限ピック／Brush 接触音**: 立ち上がりランプ（16 サンプル）と 2.1 kHz LPF（`exc_noise_lp_state` / `exc_air_lp_state`）を通し、raw ホワイトノイズ由来の `d3` スパイクを防止する。
+
+### 3.4 奏法（Slide / Hammer / Pull / Harmonic / Release）設計
+
+- **Slide / Gliss**: 内部線形ピッチ $p$ に $C^\infty$ フレット・ディテント $g(p) = p - \frac{\alpha}{2\pi}\sin(2\pi p)$ を適用し、整数フレット付近でわずかに滞留・フレット間で素早く移動するフレット付きギター特有の挙動を実現。整数フレット通過ごとにボディタップ、1.4 ms の微小高域吸収、巻弦摩擦音を付加する。
+- **Hammer / Pull**: 旧音高の定在波を `damp_waveguide_uniform(0.22)`＋`xfade_tail` で抑えることで、遅延長切替時の基音逆位相キャンセル（オクターブ上がりのキンキン音）を防止する。
+- **Harmonic**: ノード（12F/7F/19F/5F/4F/9F/3F）に応じた純正倍音シフトに加え、倍音自身の基音周期 $f_s / f_{\text{harm}}$ での正帰還強化コムと低めの高域損失、指離れタッチ音で透明なベル響きを作る。
+- **Release**: `release_velocity` に応じて減衰時定数（~42〜82 ms）を連続制御し、押弦中の巻弦リリース時にはエネルギー・リリース速度比例の微細な左手シフトノイズを発生させる。
+
+---
+
+## 4. ブリッジ連成・ステレオ Body IR コンボルバ設計 (`body_convolver.rs`)
+
+### 4.1 弦間共鳴と弦別空間放射
+
+- **自己フィードバック除外型ブリッジ共鳴**: 各弦の出力 `bf[s]` を 950 Hz LPF で平滑化し、`total_lp - last_string_lp[s]` のみを弦 `s` へ戻すことで自己発振を物理的に遮断。無音開放弦が休符後に不協和なドローンを残さないよう、アイドル開放弦には短めの減衰上限（`t60 <= 0.28s`）を設けている。
+- **弦別空間チルト**: 1 弦（`+1.0`）〜 6 弦（`-1.0`）の重み付き和 `bridge_tilt` を `BodyConvolver::process_sample_stereo` へ渡し、ダイレクトサドル成分とボディ M/S 出力へ微細な L/R バイアスを付与する。FFT 計算量を増やさずにアルペジオの立体分離とストロークの左右掃引感を実現している。
+
+### 4.2 ゼロレイテンシ 4096-tap 分割畳み込み
+
+- **Partition 0（taps `0..128`）**: 2 倍長リングバッファ上で時間領域ドット積を毎サンプル実行（WASM では `f32x4` `simd128` 命令で 32 FMA/ch）→ **レイテンシ 0 サンプル**。
+- **Partitions 1..31（taps `128..4096`, 85.3 ms @ 48 kHz）**: 128 サンプル蓄積ごとに 256 点 Radix-2 FFT による Overlap-Save 畳み込みを実行し、周波数遅延線（FDL）で 31 パーティションを複素積和する。ブロック境界に依存せず **任意のホストブロック長でビット完全一致** する。
+- **帯域制限リサンプリング＆`body_size` 時間軸ワープ**: 48 kHz 以外のサンプルレートや `body_size != 0.56` の場合、8-tap Hann 窓付き帯域制限 sinc 補間（ダウンサンプリング時カットオフ $f_c = 0.96 / \text{ratio}$）でエイリアシングなしに IR を再パーティション化する。
+
+### 4.3 パラメトリック補正・FDN ルーム・ジッパーノイズ対策
+
+- **軽量パラメータ分離**: `body_mix`, `body_brightness`, `stereo_width`, `mic_blend`, `room_mix` の変更時は `set_fast_params()` のみを呼び、IR や FDN の再計算を回避しつつ 45 Hz（~3.5 ms）1 次 LPF で毎サンプル平滑化してオートメーション時のジッパーノイズを排除する。
+- **3 段 Schroeder ディフューザ＋変調 4ch Hadamard FDN**: 3.1 / 5.4 / 7.9 ms の全通過ディフューザと、0.23〜0.43 Hz の 4 相正弦波変調付き 4×4 直交 Hadamard フィードバック遅延網により金属的コムスパイクのない木質スタジオ残響を生成する。`room_size` が遅延長・RT60（0.19〜0.95 s）・高域吸音を連動制御し、`room_mix` がウェット量を独立制御する。
+
+---
+
+## 5. 出力ダイナミクス設計 (`lib.rs`)
+
+- **ステレオリンク True-RMS オプティカルレベラー**: 28 ms の二乗平均積分（`rms_sq_env`）により低音弦の基本波周期リップルと相互変調歪みを完全に防ぎつつ、18 ms アタック / 220 ms リリースで強奏コードのみを穏やかにまとめる。
+- **広域 C1 ソフトシーリング (`soft_ceil`)**: 閾値 `0.78` 〜 天井 `0.94`（幅 `0.16`）の $\tanh$ 接続による緊急保護。プレリミッタゲイン（`0.80 * gain_smooth`、メイクアップ `1.04`）と合わせ、通常演奏〜強奏ストロークまでフラットトップ飽和を起こさないリニアなヘッドルームを確保している。
+
+---
+
+## 6. メタデータ＆最小位相 Body IR 生成パイプライン (`tools/`)
+
+```mermaid
+flowchart TD
+    M1["metadata/descriptor.json"] --> GEN["tools/generate_metadata.py"]
+    M2["metadata/presets.json"] --> GEN
+    GEN --> CBOR["target/generated/guitar-phys_descriptor.cbor"]
+    GEN --> PROF["crates/guitar-phys-core/src/generated_profiles.rs"]
+    GEN --> DESC["crates/guitar-phys-wasm/src/generated_descriptor.rs"]
+    GEN --> IRGEN["tools/generate_body_irs.py"]
+    IRGEN --> IRS["crates/guitar-phys-core/src/generated_body_irs.rs"]
+    CBOR --> EMB["tools/append_custom_sections.py"]
+    IFACE["metadata/interface.soraoto"] --> EMB
+    WASM["target/.../guitar_phys_wasm.wasm"] --> EMB
+    EMB --> DIST["dist/guitar-phys.wasm"]
+```
+
+- **因果最小位相 Body IR 合成** (`tools/generate_body_irs.py`):
+  1. 低域の結合空洞・表板モード（8〜9 モード: A0, T(1,1), B1, 双極子等）と高密度スプルース／シダー板モード場（760 Hz〜11.4 kHz, 約 365 モード、曲げ波分散・左右デュアルマイク放射極性付き）を重畳。
+  2. 4.5 ms 以降を滑らかに 1.35 kHz LPF へブレンドし、高域の粒状テイル残響を抑制。
+  3. 目標ボディ伝達関数との 1/2 オクターブ平滑補正比に対し **Real Cepstrum（実ケプストラム）因果最小位相リフタ** を適用し、ゼロ位相プリリンギングを完全に排除。
+  4. 100 Hz〜5.5 kHz の 1/3 オクターブ平均エネルギーで正規化し、ピーク正規化 `i16` 配列として Rust コードへ静的に埋め込む。
+
+---
+
+## 7. サンプルレート非依存性・WASM 実行性能設計
+
+- **係数の事前計算**: `PhysicalString::prepare`・`GuitarEngine::prepare`・`BodyConvolver::configure` で全平滑・減衰係数（`bend_alpha`, `vib_alpha`, `hf_slew`, `env_alpha`, `air_lp_a`, `squeak_decay`, `xfade_decay`, `tap_decay`, `dc_r`, `rms_alpha` 等）をサンプルレートから 1 回だけ計算してキャッシュし、オーディオ処理ループ内の `exp_f32` 呼び出しを大幅に削減している。
+- **セグメント一括処理**: `guitar-phys-wasm` の `soraoto_plugin_process` と `guitar-phys-cli` の `Timeline::render` は、アクティブな線形パラメータランプがない区間では次のイベント／パラメータ変更点までをまとめて `process_block(&mut out_l[i..seg_end], ...)` へ渡す。サンプル精度・ビット決定性を 100% 維持しつつブロック処理オーバーヘッドを最小化する。
+- **対数パラメータスケール**: `math::ln_f32` / `exp_f32` を用いて WASM 側 `norm_to_plain` で `log` スケールパラメータを `#![no_std]` 環境下で正確に展開する。
+- **メモリ・スタック設計**: WASM 側は 1 MiB の LIFO 固定アリーナ（`FixedArena`）をホスト通信・入出力バッファ専用に提供し、`BodyConvolver` の FDN バッファ（`3584 × 4`）およびディフューザ長は 48 kHz での最大 `room_size=1.0` と 96 kHz 動作の両立・省メモリ化のバランスで設計している。

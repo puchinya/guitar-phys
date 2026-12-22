@@ -780,7 +780,7 @@ impl GuitarEngine {
             self.gain_smooth += (target_gain - self.gain_smooth) * gain_alpha;
 
             // Clean studio drive (ample linear transient headroom so even ff 6-string strums stay distortion-free)
-            let drive = self.gain_smooth * 0.80;
+            let drive = self.gain_smooth * 0.78;
             let dl = sanitize(bl * drive);
             let dr = sanitize(br * drive);
 
@@ -1392,6 +1392,33 @@ mod tests {
         let b1 = render_buzz(0.95);
         let diff_rms = (b0.iter().zip(b1.iter()).map(|(a, b)| (a - b).powi(2)).sum::<f32>() / b0.len() as f32).sqrt();
         assert!(diff_rms > 1e-4, "fret_buzz=0.95 had no audible effect: diff_rms={}", diff_rms);
+
+        // 1b. Normal nylon fingerstyle thumb pluck (vel=0.80, fret_buzz=0.08) must stay 100% buzz-free!
+        let render_nylon_thumb = |buzz: f32| -> Vec<f32> {
+            let mut eng = Box::new(GuitarEngine::new(&PROFILE_NYLON_CLASSICAL));
+            eng.prepare(48_000.0, 128);
+            eng.reset(56);
+            eng.set_plain_parameter(GuitarParamId::FingerMix, 0.92);
+            eng.set_plain_parameter(GuitarParamId::FretBuzz, buzz);
+            eng.handle_event(GuitarEvent::NoteOn {
+                event_id: 1,
+                pitch_semitones: 41.0, // F2
+                velocity: 0.80,
+                articulation: Articulation::LetRing,
+                string: Some(6),
+                fret: Some(1),
+                pick_direction: PickDirection::Thumb,
+                harmonic_node: 0,
+            });
+            let mut l = vec![0.0f32; 9600];
+            let mut r = vec![0.0f32; 9600];
+            eng.process_block(&mut l, &mut r);
+            l
+        };
+        let nb0 = render_nylon_thumb(0.0);
+        let nb1 = render_nylon_thumb(0.08);
+        let n_diff = (nb0.iter().zip(nb1.iter()).map(|(a, b)| (a - b).powi(2)).sum::<f32>() / nb0.len() as f32).sqrt();
+        assert!(n_diff < 1e-6, "normal nylon thumb pluck triggered unwanted fret buzz: diff={}", n_diff);
 
         // 2. Per-string stereo bias: string 6 (bass) leans slightly more L than string 1 (treble)
         let pan_ratio = |string: u8, pitch: f32| -> f32 {
