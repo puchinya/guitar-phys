@@ -95,12 +95,13 @@ def analyze_file(path: str, strict: bool = False) -> bool:
     sus_d3_max = 0.0
     sus_click_crest = 0.0
     for bi in range(5, max(5, num_blks - 2)):
-        # Strictly steady sustain: decaying cleanly across 45 ms after any strum/attack onset
+        # Strictly steady sustain: decaying cleanly across 45 ms and not immediately preceding a new attack onset
         if (
             blk_rms[bi] > 0.006
             and blk_rms[bi] < blk_rms[bi - 1]
             and blk_rms[bi - 1] < blk_rms[bi - 2]
             and blk_rms[bi - 2] < blk_rms[bi - 3]
+            and blk_rms[bi + 1] <= blk_rms[bi] * 1.15
         ):
             if blk_d3[bi] > sus_d3_max:
                 sus_d3_max = blk_d3[bi]
@@ -121,12 +122,15 @@ def analyze_file(path: str, strict: bool = False) -> bool:
                 d3_sq += 0.5 * (d3l * d3l + d3r * d3r)
             sus_d2_ratios.append(math.sqrt(d2_sq / max(sig_sq, 1e-12)))
             d3_rms = math.sqrt(d3_sq / max(1, s1 - max(3, s0 + 2)))
-            if blk_d3[bi] > 0.020:
+            # Relative click crest catches clicks even on quiet tracks (e.g. -9 dB nylon classical!)
+            if blk_d3[bi] > max(0.0012, peak * 0.0035):
                 crest = blk_d3[bi] / max(d3_rms, 1e-9)
                 if crest > sus_click_crest:
                     sus_click_crest = crest
 
-    med_d2 = sorted(sus_d2_ratios)[len(sus_d2_ratios) // 2] if sus_d2_ratios else 0.0
+    sus_d2_sorted = sorted(sus_d2_ratios)
+    med_d2 = sus_d2_sorted[len(sus_d2_sorted) // 2] if sus_d2_sorted else 0.0
+    p95_d2 = sus_d2_sorted[int(len(sus_d2_sorted) * 0.95)] if sus_d2_sorted else 0.0
 
     # Tail floor (last 0.4s)
     tail_n = min(n, int(sr * 0.4))
@@ -150,10 +154,10 @@ def analyze_file(path: str, strict: bool = False) -> bool:
         issues.append(f"DC({dc:.4f})")
     if max_d3 > 0.14:
         issues.append(f"ATK_D3({max_d3:.3f})")
-    if sus_d3_max > 0.060 or sus_click_crest > 10.5:
+    if sus_d3_max > 0.060 or sus_click_crest > 11.5:
         issues.append(f"SUS_CLICK(d3={sus_d3_max:.4f},crest={sus_click_crest:.1f})")
-    if med_d2 > 0.10:
-        issues.append(f"SUS_BUZZ({med_d2:.3f})")
+    if med_d2 > 0.055 or p95_d2 > 0.085:
+        issues.append(f"SUS_BUZZ(med={med_d2:.3f},p95={p95_d2:.3f})")
     if corr < 0.20:
         issues.append(f"PHASE({corr:.2f})")
 
@@ -162,7 +166,7 @@ def analyze_file(path: str, strict: bool = False) -> bool:
     print(
         f"{name:<32} dur={dur:5.1f}s pk={peak_db:+5.1f}dB rms={rms_db:+5.1f}dB "
         f"crest={crest_db:4.1f}dB tail={tail_db:+5.1f}dB corr={corr:+.2f} S/M={side_ratio:.2f} | "
-        f"d3={max_d3:.4f} sus_d3={sus_d3_max:.4f} sus_d2={med_d2:.3f} sat={sat_count} | {status}"
+        f"d3={max_d3:.4f} sus_d3={sus_d3_max:.4f} sus_d2={med_d2:.3f}(p95={p95_d2:.3f}) crest={sus_click_crest:4.1f} sat={sat_count} | {status}"
     )
     return (not issues) or (not strict)
 

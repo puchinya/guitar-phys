@@ -790,9 +790,9 @@ impl PhysicalString {
         } else {
             1.0 + (1.0 - str_prof.wound_factor) * 0.08
         };
-        // Classical nylon material split: silver-wound basses (4-6) stay crisp while plain nylon trebles (1-3) stay silky warm
+        // Classical nylon material split: wound basses stay warm & clean (1.0), plain nylon trebles extra silky (0.88)
         let nylon_split = if is_classical_nylon {
-            if str_prof.wound_factor > 0.7 { 1.08 } else { 0.86 }
+            if str_prof.wound_factor > 0.7 { 1.00 } else { 0.88 }
         } else {
             1.0
         };
@@ -1571,9 +1571,9 @@ impl PhysicalString {
         let mut buzz_out = 0.0f32;
         if gp.fret_buzz > 0.005 && !self.is_dead_or_brush {
             let clearance = clamp(
-                1.14 - gp.fret_buzz * 0.68 - str_prof.wound_factor * 0.06,
+                1.22 - gp.fret_buzz * 0.78 - str_prof.wound_factor * 0.06,
                 0.40,
-                1.18,
+                1.24,
             );
             let excess = (-next_y) - clearance;
             let target_buzz = if excess > 0.0 {

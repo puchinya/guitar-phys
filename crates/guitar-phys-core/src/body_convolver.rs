@@ -622,15 +622,15 @@ impl BodyConvolver {
         self.fdn_in_lp_a = one_pole_coeff(fdn_damp_hz + 350.0, self.sample_rate);
         self.fdn_hp_a = one_pole_coeff(130.0, self.sample_rate);
 
-        // Calibrate asymmetric condenser-mic stereo Early Reflections (3.7..14.7 ms scaled by room_size)
-        let er_scale = 0.76 + 0.52 * rsz;
-        let er_sec_l: [f32; 3] = [0.00371, 0.00733, 0.01211];
-        let er_sec_r: [f32; 3] = [0.00487, 0.00913, 0.01477];
+        // Calibrate diffused condenser-mic stereo Early Reflections (11..16 ms, fed POST-diffuser -> zero comb buzz!)
+        let er_scale = 0.78 + 0.44 * rsz;
+        let er_sec_l: [f32; 3] = [0.0113, 0.0157, 0.0199];
+        let er_sec_r: [f32; 3] = [0.0131, 0.0173, 0.0221];
         for k in 0..3 {
-            self.er_taps_l[k] = ((er_sec_l[k] * er_scale * self.sample_rate) as usize).clamp(16, ER_BUF_LEN - 4);
-            self.er_taps_r[k] = ((er_sec_r[k] * er_scale * self.sample_rate) as usize).clamp(16, ER_BUF_LEN - 4);
+            self.er_taps_l[k] = ((er_sec_l[k] * er_scale * self.sample_rate) as usize).clamp(32, ER_BUF_LEN - 4);
+            self.er_taps_r[k] = ((er_sec_r[k] * er_scale * self.sample_rate) as usize).clamp(32, ER_BUF_LEN - 4);
         }
-        self.er_lp_a = one_pole_coeff(5800.0, self.sample_rate);
+        self.er_lp_a = one_pole_coeff(3400.0, self.sample_rate);
     }
 
     #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
@@ -953,25 +953,23 @@ impl BodyConvolver {
         let room_l = 0.5 * (y[0] - y[1] + y[2] - y[3]);
         let room_r = 0.5 * (y[0] + y[1] - y[2] - y[3]);
 
-        // 6-tap asymmetric wooden-studio Early Reflections (feedforward only -> zero comb buzz, 3D mic air!)
-        self.er_lp_l = sanitize((1.0 - self.er_lp_a) * hp_l + self.er_lp_a * self.er_lp_l);
-        self.er_lp_r = sanitize((1.0 - self.er_lp_a) * hp_r + self.er_lp_a * self.er_lp_r);
+        // Allpass-diffused warm wooden Early Reflections (fed from post-diffuser `in_l/in_r` -> zero 3-5ms comb buzz!)
+        self.er_lp_l = sanitize((1.0 - self.er_lp_a) * in_l + self.er_lp_a * self.er_lp_l);
+        self.er_lp_r = sanitize((1.0 - self.er_lp_a) * in_r + self.er_lp_a * self.er_lp_r);
         let ei = self.er_idx;
         self.er_buf_l[ei] = self.er_lp_l;
         self.er_buf_r[ei] = self.er_lp_r;
         let el0 = self.er_buf_l[ei.wrapping_sub(self.er_taps_l[0]) & ER_BUF_MASK];
         let el1 = self.er_buf_l[ei.wrapping_sub(self.er_taps_l[1]) & ER_BUF_MASK];
-        let el2 = self.er_buf_l[ei.wrapping_sub(self.er_taps_l[2]) & ER_BUF_MASK];
         let er0 = self.er_buf_r[ei.wrapping_sub(self.er_taps_r[0]) & ER_BUF_MASK];
         let er1 = self.er_buf_r[ei.wrapping_sub(self.er_taps_r[1]) & ER_BUF_MASK];
-        let er2 = self.er_buf_r[ei.wrapping_sub(self.er_taps_r[2]) & ER_BUF_MASK];
         self.er_idx = (ei + 1) & ER_BUF_MASK;
-        let er_l = 0.50 * el0 - 0.34 * er1 + 0.24 * el2;
-        let er_r = 0.50 * er0 - 0.34 * el1 + 0.24 * er2;
+        let er_l = 0.62 * el0 + 0.38 * er1;
+        let er_r = 0.62 * er0 + 0.38 * el1;
 
         // Independent studio room ambience wet gain (room_mix = 0.0 -> 100% dry)
         let width_scale = 0.45 + 0.55 * self.stereo_width;
-        let er_wet = 0.14 * self.room_mix * width_scale;
+        let er_wet = 0.075 * self.room_mix * width_scale;
         let room_wet = 0.24 * self.room_mix * width_scale;
         out_l += er_l * er_wet + room_l * room_wet;
         out_r += er_r * er_wet + room_r * room_wet;

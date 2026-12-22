@@ -2086,15 +2086,69 @@ mod tests {
         };
         let (dry_l, dry_r) = render_er(0.0);
         let (wet_l, wet_r) = render_er(0.45);
-        // Check 4..18 ms early-reflection window (samples 192..864)
-        let er_diff = (192..864)
+        // Check 12..35 ms diffused early-reflection window (samples 576..1680)
+        let er_diff = (576..1680)
             .map(|i| (wet_l[i] - dry_l[i]).powi(2) + (wet_r[i] - dry_r[i]).powi(2))
             .sum::<f32>()
-            / (2.0 * 672.0);
+            / (2.0 * 1104.0);
         assert!(
-            er_diff.sqrt() > 0.001,
-            "early reflections had no audible 3..18 ms energy: diff_rms={}",
+            er_diff.sqrt() > 0.0005,
+            "diffused early reflections had no audible 12..35 ms energy: diff_rms={}",
             er_diff.sqrt()
+        );
+
+        // 3. Nylon classical bass E2/A2 sustain + fret_buzz=0.08 must stay 100% buzz-free (identical to fret_buzz=0.0)
+        //    and keep low-buzz sustain ratio d2/rms < 0.010 across the entire bass sustain tail.
+        let render_nylon_bass = |buzz: f32| -> (Vec<f32>, Vec<f32>) {
+            let mut ne = Box::new(GuitarEngine::new(&PROFILE_NYLON_CLASSICAL));
+            ne.prepare(48_000.0, 128);
+            ne.reset(909);
+            ne.set_plain_parameter(GuitarParamId::FingerMix, 0.92);
+            ne.set_plain_parameter(GuitarParamId::FretBuzz, buzz);
+            ne.set_plain_parameter(GuitarParamId::RoomMix, 0.52);
+            ne.handle_event(GuitarEvent::NoteOn {
+                event_id: 1,
+                pitch_semitones: 40.0,
+                velocity: 0.85,
+                articulation: Articulation::LetRing,
+                string: Some(6),
+                fret: Some(0),
+                pick_direction: PickDirection::Thumb,
+                harmonic_node: 0,
+            });
+            let mut l = vec![0.0f32; 48_000];
+            let mut r = vec![0.0f32; 48_000];
+            ne.process_block(&mut l, &mut r);
+            (l, r)
+        };
+        let (nb0_l, nb0_r) = render_nylon_bass(0.0);
+        let (nb1_l, nb1_r) = render_nylon_bass(0.08);
+        let buzz_leak = nb0_l
+            .iter()
+            .zip(nb1_l.iter())
+            .chain(nb0_r.iter().zip(nb1_r.iter()))
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            buzz_leak < 1e-6,
+            "nylon bass leaked fret_buzz at default setting 0.08: max_diff={}",
+            buzz_leak
+        );
+        let mut bd2 = 0.0f32;
+        let mut bsig = 0.0f32;
+        for i in 9_600..38_400 {
+            let m0 = 0.5 * (nb1_l[i] + nb1_r[i]);
+            let m1 = 0.5 * (nb1_l[i - 1] + nb1_r[i - 1]);
+            let m2 = 0.5 * (nb1_l[i - 2] + nb1_r[i - 2]);
+            let d2 = m0 - 2.0 * m1 + m2;
+            bd2 += d2 * d2;
+            bsig += m0 * m0;
+        }
+        let bass_d2_ratio = (bd2 / (bsig + 1e-12)).sqrt();
+        assert!(
+            bass_d2_ratio < 0.008,
+            "nylon bass sustain had excessive HF buzz ratio: d2/rms={}",
+            bass_d2_ratio
         );
     }
 }
