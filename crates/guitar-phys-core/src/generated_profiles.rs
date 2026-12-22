@@ -194,7 +194,7 @@ pub const PROFILE_STEEL_FINGERSTYLE: GuitarProfile = GuitarProfile {
         pick_noise_gain: 0.12f32,
         finger_pulse_ms: 2.5f32,
         finger_lpf_hz: 2800.0f32,
-        nail_transient_gain: 0.36f32,
+        nail_transient_gain: 0.16f32,
         repluck_damp_ms: 2.0f32,
         down_pol_y_ratio: 0.66f32,
         up_pol_y_ratio: 0.56f32,

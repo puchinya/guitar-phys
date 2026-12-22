@@ -514,19 +514,19 @@ pub fn render_gozen0jino_page(guitardsl_path: &Path, out_dir: &Path, strum_param
 
                     // Expressive acoustic phrasing contour: musical arch across the bar, melodic climax lift,
                     // tender off-beat breathing, and laid-back singing lead rubato (+6 ms pocket)
-                    let pitch_lift = ((midi - 66) as f32 * 0.008).clamp(-0.06, 0.07);
+                    let pitch_lift = ((midi - 66) as f32 * 0.004).clamp(-0.04, 0.035);
                     let phrase_arch = (std::f32::consts::PI * ((m_beat + 0.35) / 4.2).clamp(0.0, 1.0)).sin();
                     let beat_accent = if (m_beat - m_beat.round()).abs() < 0.05 {
-                        1.04
+                        1.03
                     } else {
-                        0.91
+                        0.92
                     };
-                    let climax_boost = if mn.beats >= 0.95 { 1.04 } else { 1.0 };
-                    let mel_vel = ((dyn_vel * 0.84 + 0.05 + pitch_lift + phrase_arch * 0.055)
+                    let climax_boost = if mn.beats >= 0.95 { 1.03 } else { 1.0 };
+                    let mel_vel = ((dyn_vel * 0.80 + 0.05 + pitch_lift + phrase_arch * 0.045)
                         * beat_accent
                         * climax_boost
-                        * (1.0 + rng.next_bipolar() * 0.05))
-                        .clamp(0.40, 0.90);
+                        * (1.0 + rng.next_bipolar() * 0.045))
+                        .clamp(0.40, 0.84);
 
                     // Organic singing lead timing pocket (slightly laid-back on held notes, breathing on 8ths)
                     let pocket_sec = if mn.beats >= 0.95 { 0.008 } else { 0.004 };
@@ -560,7 +560,7 @@ pub fn render_gozen0jino_page(guitardsl_path: &Path, out_dir: &Path, strum_param
                         Some((nx_str, is_legato))
                     });
                     let gate = if next_is_rest {
-                        0.86
+                        0.92
                     } else if let Some((nx_str, is_legato)) = next_info {
                         if is_legato {
                             1.02
@@ -651,15 +651,15 @@ pub fn render_gozen0jino_page(guitardsl_path: &Path, out_dir: &Path, strum_param
     let (lead_l, lead_r) = lead_tl.render(
         &PROFILE_STEEL_FINGERSTYLE,
         |eng: &mut GuitarEngine| {
-            eng.set_plain_parameter(GuitarParamId::FingerMix, 0.44);
-            eng.set_plain_parameter(GuitarParamId::PickPosition, 0.19);
-            eng.set_plain_parameter(GuitarParamId::PickHardness, 0.56);
-            eng.set_plain_parameter(GuitarParamId::PickNoise, 0.18);
-            eng.set_plain_parameter(GuitarParamId::FretBuzz, 0.08);
-            eng.set_plain_parameter(GuitarParamId::SqueakLevel, 0.08);
+            eng.set_plain_parameter(GuitarParamId::FingerMix, 0.48);
+            eng.set_plain_parameter(GuitarParamId::PickPosition, 0.23);
+            eng.set_plain_parameter(GuitarParamId::PickHardness, 0.46);
+            eng.set_plain_parameter(GuitarParamId::PickNoise, 0.10);
+            eng.set_plain_parameter(GuitarParamId::FretBuzz, 0.04);
+            eng.set_plain_parameter(GuitarParamId::SqueakLevel, 0.06);
             eng.set_plain_parameter(GuitarParamId::SympatheticLevel, 0.14);
             eng.set_plain_parameter(GuitarParamId::BodyAirResonance, 0.72);
-            eng.set_plain_parameter(GuitarParamId::BodyBrightness, 0.64);
+            eng.set_plain_parameter(GuitarParamId::BodyBrightness, 0.56);
             eng.set_plain_parameter(GuitarParamId::VibratoRate, 5.1);
             eng.set_plain_parameter(GuitarParamId::VibratoDepth, 15.0);
             eng.set_plain_parameter(GuitarParamId::StereoWidth, 0.52);

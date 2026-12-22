@@ -188,7 +188,7 @@
           "pick_noise_gain": 0.12,
           "finger_pulse_ms": 2.5,
           "finger_lpf_hz": 2800.0,
-          "nail_transient_gain": 0.36,
+          "nail_transient_gain": 0.16,
           "repluck_damp_ms": 2.0,
           "down_pol_y_ratio": 0.66,
           "up_pol_y_ratio": 0.56,

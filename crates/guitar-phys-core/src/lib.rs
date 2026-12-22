@@ -1883,12 +1883,17 @@ mod tests {
         eng.set_plain_parameter(GuitarParamId::PickHardness, 0.56);
         eng.set_plain_parameter(GuitarParamId::BodyBrightness, 0.64);
         eng.set_plain_parameter(GuitarParamId::FretBuzz, 0.08);
-        let melody = [(76.0f32, 12i32), (77.0, 13), (79.0, 15), (76.0, 12)];
+        let melody = [
+            (76.0f32, 12i32, Articulation::Normal),
+            (77.0, 13, Articulation::Hammer),
+            (79.0, 15, Articulation::Normal),
+            (76.0, 12, Articulation::Pull),
+        ];
         let total = 48_000usize;
         let mut l = vec![0.0f32; total];
         let mut r = vec![0.0f32; total];
         let mut pos = 0usize;
-        for (k, &(midi, fret)) in melody.iter().enumerate() {
+        for (k, &(midi, fret, art)) in melody.iter().enumerate() {
             let target = k * 10_800;
             if target > pos {
                 eng.process_block(&mut l[pos..target], &mut r[pos..target]);
@@ -1897,8 +1902,8 @@ mod tests {
             eng.handle_event(GuitarEvent::NoteOn {
                 event_id: (k + 1) as u64,
                 pitch_semitones: midi,
-                velocity: 0.94,
-                articulation: Articulation::Normal,
+                velocity: 0.90,
+                articulation: art,
                 string: Some(1),
                 fret: Some(fret),
                 pick_direction: if k % 2 == 0 { PickDirection::Down } else { PickDirection::Up },
@@ -1909,6 +1914,8 @@ mod tests {
         let mut peak = 0.0f32;
         let mut sat = 0usize;
         let mut max_d3 = 0.0f32;
+        let mut g5_d2_sq = 0.0f32;
+        let mut g5_sig_sq = 0.0f32;
         for i in 3..total {
             peak = peak.max(l[i].abs()).max(r[i].abs());
             if l[i].abs() >= 0.92 || r[i].abs() >= 0.92 {
@@ -1917,9 +1924,21 @@ mod tests {
             let d3l = (l[i] - 3.0 * l[i - 1] + 3.0 * l[i - 2] - l[i - 3]).abs();
             let d3r = (r[i] - 3.0 * r[i - 1] + 3.0 * r[i - 2] - r[i - 3]).abs();
             max_d3 = max_d3.max(d3l).max(d3r);
+            // Measure G5 (15th fret) spectral warmth in sustain [24000..31000]
+            if (24_000..31_000).contains(&i) {
+                let m0 = 0.5 * (l[i] + r[i]);
+                let m1 = 0.5 * (l[i - 1] + r[i - 1]);
+                let m2 = 0.5 * (l[i - 2] + r[i - 2]);
+                let d2 = m0 - 2.0 * m1 + m2;
+                g5_d2_sq += d2 * d2;
+                g5_sig_sq += m0 * m0;
+            }
         }
+        let g5_hf = (g5_d2_sq / (g5_sig_sq + 1e-12)).sqrt();
         assert_eq!(sat, 0, "high-fret lead melody hit saturation: peak={} sat={}", peak, sat);
-        assert!(max_d3 < 0.055, "high-fret lead melody had sharp transient distortion: max_d3={}", max_d3);
+        assert!(peak < 0.80, "high-fret lead melody spiked too loud: peak={}", peak);
+        assert!(max_d3 < 0.025, "high-fret lead melody/legato had sharp click/transient: max_d3={}", max_d3);
+        assert!(g5_hf < 0.055, "high-fret G5 sustain was overly metallic/brittle: d2/rms={}", g5_hf);
 
         // 2. Nylon classical arpeggio + damper + fret change must have zero damper chop click and silky HF rolloff.
         let mut neng = Box::new(GuitarEngine::new(&PROFILE_NYLON_CLASSICAL));
