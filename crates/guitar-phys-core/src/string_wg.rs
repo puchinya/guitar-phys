@@ -168,6 +168,8 @@ pub struct PhysicalString {
     staccato: bool,
     hard_mute_remaining: u32,
     hard_mute_total: u32,
+    hard_mute_env: f32,
+    hard_mute_decay: f32,
     harmonic_comb_delay: f32,
     harmonic_comb_mix: f32,
     harmonic_comb_decay: f32,
@@ -191,6 +193,8 @@ pub struct PhysicalString {
     exc_nail_gain: f32,
     exc_nail_samples: u32,
     exc_nail_total: u32,
+    exc_nail_freq_scale: f32,
+    exc_nail_lp_state: f32,
     comb_flush_samples: u32,
     repluck_damp_samples: u32,
     repluck_damp_total: u32,
@@ -223,9 +227,11 @@ pub struct PhysicalString {
     squeak_bp_x1: f32,
     squeak_bp_x2: f32,
 
-    // Smooth crossfade-out tail when re-plucking a vibrating string at a new fret (zero click / zero ghost wave)
+    // C1-continuous crossfade-out tail when re-plucking a vibrating string at a new fret (zero click / zero kink)
     prev_bridge_out: f32,
+    prev_bridge_out2: f32,
     xfade_tail: f32,
+    xfade_vel: f32,
 
     // Ripple-free 2-stage smoothed RMS envelope (eliminates 2*f0 FM buzz in pitch glide!)
     energy_sq_lp: f32,
@@ -283,6 +289,8 @@ impl PhysicalString {
             staccato: false,
             hard_mute_remaining: 0,
             hard_mute_total: 1,
+            hard_mute_env: 1.0,
+            hard_mute_decay: 0.985,
             harmonic_comb_delay: 0.0,
             harmonic_comb_mix: 0.0,
             harmonic_comb_decay: 0.0,
@@ -304,6 +312,8 @@ impl PhysicalString {
             exc_nail_gain: 0.0,
             exc_nail_samples: 0,
             exc_nail_total: 1,
+            exc_nail_freq_scale: 1.0,
+            exc_nail_lp_state: 0.0,
             comb_flush_samples: 0,
             repluck_damp_samples: 0,
             repluck_damp_total: 1,
@@ -331,7 +341,9 @@ impl PhysicalString {
             squeak_bp_x1: 0.0,
             squeak_bp_x2: 0.0,
             prev_bridge_out: 0.0,
+            prev_bridge_out2: 0.0,
             xfade_tail: 0.0,
+            xfade_vel: 0.0,
             energy_sq_lp: 0.0,
             energy_env: 0.0,
             age_samples: 0,
@@ -388,6 +400,7 @@ impl PhysicalString {
         self.release_vel = 0.5;
         self.symp_muted = false;
         self.hard_mute_remaining = 0;
+        self.hard_mute_env = 1.0;
         self.exc_total_samples = 0;
         self.exc_pos = 0;
         self.exc_lpf_state = 0.0;
@@ -399,6 +412,7 @@ impl PhysicalString {
         self.exc_air_lp_state = 0.0;
         self.exc_nail_samples = 0;
         self.exc_nail_total = 1;
+        self.exc_nail_lp_state = 0.0;
         self.comb_flush_samples = 0;
         self.repluck_damp_samples = 0;
         self.repluck_damp_total = 1;
@@ -414,7 +428,9 @@ impl PhysicalString {
         self.squeak_bp_x1 = 0.0;
         self.squeak_bp_x2 = 0.0;
         self.prev_bridge_out = 0.0;
+        self.prev_bridge_out2 = 0.0;
         self.xfade_tail = 0.0;
+        self.xfade_vel = 0.0;
         self.energy_sq_lp = 0.0;
         self.energy_env = 0.0;
         self.age_samples = 0;
@@ -431,6 +447,17 @@ impl PhysicalString {
             self.current_pitch = p;
             self.current_fret = 0;
         }
+    }
+
+    /// Push a C1-continuous (value + slope matched) critically-damped crossfade tail for `scale`
+    /// fraction of the disappearing string bridge force so fret changes & re-plucks never click.
+    #[inline]
+    fn push_xfade_tail(&mut self, scale: f32) {
+        let y0 = self.prev_bridge_out * scale;
+        let v0 = (self.prev_bridge_out - self.prev_bridge_out2) * scale;
+        let r = self.xfade_decay;
+        self.xfade_tail = sanitize(self.xfade_tail + y0);
+        self.xfade_vel = sanitize(self.xfade_vel + v0 + (1.0 - r) * y0);
     }
 
     /// Zero the active waveguide & filter memories cleanly so muted/slept strings never leak ghost audio.
@@ -496,6 +523,7 @@ impl PhysicalString {
         self.velocity_last = vel;
         self.quiet_samples = 0;
         self.hard_mute_remaining = 0;
+        self.hard_mute_env = 1.0;
         self.pressure_expr = 0.0;
         self.brightness_expr = 0.5;
         self.bend_target = 0.0;
@@ -585,7 +613,7 @@ impl PhysicalString {
             self.comb_buf = [0.0; COMB_BUF_LEN];
             self.comb_flush_samples = 0;
             if matches!(p.articulation, Articulation::Hammer | Articulation::Pull) && pitch_jump > 0.25 {
-                self.xfade_tail = sanitize(self.xfade_tail + self.prev_bridge_out * 0.78);
+                self.push_xfade_tail(0.78);
                 self.damp_waveguide_uniform(0.22);
                 self.hf_smooth_y = str_prof.hf_loss_y;
                 self.hf_smooth_x = str_prof.hf_loss_x;
@@ -627,7 +655,7 @@ impl PhysicalString {
                     // Continuous pitch glide; gently attenuate old-pitch standing wave on multi-fret slides
                     // to prevent fundamental phase-cancellation hollowness, and keep slide friction subtle.
                     if pitch_jump > 1.25 {
-                        self.xfade_tail = sanitize(self.xfade_tail + self.prev_bridge_out * 0.45);
+                        self.push_xfade_tail(0.45);
                         self.damp_waveguide_uniform(0.62);
                     }
                     self.exc_total_samples = (self.sample_rate * 0.0014).max(6.0) as u32;
@@ -671,15 +699,15 @@ impl PhysicalString {
             self.hf_smooth_y = str_prof.hf_loss_y;
             self.hf_smooth_x = str_prof.hf_loss_x;
         } else if abs_f32(sounding_pitch - prev_pitch) > 0.25 {
-            // Fret/chord change: smooth tail crossfade of prior note + clean waveguide at new length
-            self.xfade_tail = sanitize(self.xfade_tail + self.prev_bridge_out);
+            // Fret/chord change: C1-continuous tail crossfade of prior note + clean waveguide at new length
+            self.push_xfade_tail(1.0);
             self.clear_waveguide();
             self.hf_smooth_y = str_prof.hf_loss_y;
             self.hf_smooth_x = str_prof.hf_loss_x;
         } else {
             // Same-fret re-strum: uniformly attenuate entire active delay loop (zero rectangular hole!)
-            // with smooth xfade_tail crossfade + brief Hann-windowed pick-on-vibrating-string contact brush.
-            self.xfade_tail = sanitize(self.xfade_tail + self.prev_bridge_out * (1.0 - 0.46));
+            // with C1-continuous crossfade + brief Hann-windowed pick-on-vibrating-string contact brush.
+            self.push_xfade_tail(1.0 - 0.46);
             self.damp_waveguide_uniform(0.46);
             let damp_ms = clamp(exc_prof.repluck_damp_ms * (1.05 - 0.35 * vel), 0.6, 2.4);
             let damp_n = ((self.sample_rate * damp_ms * 0.001) as u32).clamp(20, 140);
@@ -790,19 +818,23 @@ impl PhysicalString {
 
             // Tactile pick/nail-on-steel micro-scrape (ultra-brief 1.5-3.2 ms transient -> crisp string contact, zero hiss!)
             let wound_boost = 0.78 + 0.65 * str_prof.wound_factor;
-            let pick_noise_scale = (1.0 - 0.52 * finger_amt) * p.pick_noise * exc_prof.pick_noise_gain;
+            let thumb_soft = if p.pick_direction == PickDirection::Thumb { 0.35 } else { 1.0 };
+            let pick_noise_scale = (1.0 - 0.52 * finger_amt) * thumb_soft * p.pick_noise * exc_prof.pick_noise_gain;
             let harm_touch = if p.articulation == Articulation::Harmonic { 0.04 * vel } else { 0.0 };
             self.exc_noise_gain =
                 pick_noise_scale * wound_boost * (0.28 + 0.72 * eff_hardness) * vel_bright * 1.45 + harm_touch;
             self.exc_noise_samples = ((self.sample_rate * (0.0014 + 0.0018 * eff_vel)) as u32).clamp(18, 200);
             self.exc_noise_total = self.exc_noise_samples.max(1);
 
-            // Tactile fingernail / pick-edge steel-string release glint (smooth Hann-windowed -> zero step splash!)
+            // Tactile fingernail / pick-edge release glint (band-limited to profile finger_lpf_hz -> warm on nylon, crisp on steel!)
             let contact_amt = 0.32 + 0.68 * finger_amt;
             self.exc_nail_gain =
                 contact_amt * exc_prof.nail_transient_gain * vel_bright * (0.65 + 0.45 * (1.0 - str_prof.wound_factor));
-            self.exc_nail_samples = ((self.sample_rate * (0.00055 + 0.00025 * str_prof.wound_factor)) as u32).clamp(10, 56);
+            self.exc_nail_freq_scale = clamp(exc_prof.finger_lpf_hz / 2800.0, 0.58, 1.15);
+            let nail_dur_sec = (0.00055 + 0.00025 * str_prof.wound_factor) / self.exc_nail_freq_scale;
+            self.exc_nail_samples = ((self.sample_rate * nail_dur_sec) as u32).clamp(10, 72);
             self.exc_nail_total = self.exc_nail_samples.max(1);
+            self.exc_nail_lp_state = 0.0;
             self.comb_flush_samples = 0;
 
             // Palm mute: tight woody pitched chug (not dull thud); normal strum: crisp spruce bridge knock
@@ -854,9 +886,12 @@ impl PhysicalString {
         }
         self.note_held = false;
         self.let_ring = false;
-        let samples = ((self.sample_rate * clamp(duration_sec, 0.002, 0.020)) as u32).max(32);
+        let samples = ((self.sample_rate * clamp(duration_sec, 0.004, 0.025)) as u32).max(64);
         self.hard_mute_total = samples;
         self.hard_mute_remaining = samples;
+        self.hard_mute_env = 1.0;
+        // Smooth per-sample exponential decay to -65 dB over `samples` -> zero mid-cycle bass chop click!
+        self.hard_mute_decay = exp_f32(-7.5 / (samples as f32));
         self.pending_body_tap += touch_tap;
     }
 
@@ -927,6 +962,7 @@ impl PhysicalString {
             if abs_f32(eff_symp) < 1e-6
                 && self.squeak_env < 1e-5
                 && abs_f32(self.xfade_tail) < 1e-6
+                && abs_f32(self.xfade_vel) < 1e-6
                 && abs_f32(self.exc_air_lp_state) < 1e-6
             {
                 return (0.0, 0.0);
@@ -1140,18 +1176,19 @@ impl PhysicalString {
         let mut g_y = clamp(exp_f32(-6.907755 / (t60_y * f0_y).max(0.5)), 0.15, 0.9997);
         let mut g_x = clamp(exp_f32(-6.907755 / (t60_x * f0_x).max(0.5)), 0.15, 0.9998);
 
-        // Hard mute (.m / damper): smooth rapid damping followed by clean waveguide clear (zero ghost audio)
+        // Hard mute (.m / damper): smooth per-sample output & loop attenuation to -65 dB before clear (zero click!)
+        let mut mute_out_scale = 1.0f32;
+        let mut finish_hard_mute = false;
         if self.hard_mute_remaining > 0 {
-            let mute_g = exp_f32(-9.0 / (self.hard_mute_total as f32).max(16.0));
-            g_y *= mute_g.max(0.25);
-            g_x *= mute_g.max(0.25);
+            self.hard_mute_env *= self.hard_mute_decay;
+            mute_out_scale = self.hard_mute_env;
+            g_y *= 0.86;
+            g_x *= 0.86;
+            hf_y = hf_y.max(0.42);
+            hf_x = hf_x.max(0.42);
             self.hard_mute_remaining -= 1;
             if self.hard_mute_remaining == 0 {
-                self.xfade_tail = sanitize(self.xfade_tail + self.prev_bridge_out);
-                self.clear_waveguide();
-                self.active = false;
-                self.energy_sq_lp = 0.0;
-                self.energy_env = 0.0;
+                finish_hard_mute = true;
             }
         }
 
@@ -1282,16 +1319,24 @@ impl PhysicalString {
                 self.exc_air_lp_state *= self.air_lp_a;
                 airborne_pick += self.exc_air_lp_state;
             }
-            // Add silky Hann-windowed fingernail/pick-edge metallic release glint (zero step discontinuity!)
+            // Add silky Hann-windowed fingernail/pick-edge release glint, band-limited by profile LPF
             if self.exc_nail_samples > 0 {
                 let total = (self.exc_nail_total as f32).max(1.0);
                 let elapsed = total - (self.exc_nail_samples as f32);
                 let u = (elapsed + 0.5) / total;
                 let win = sin_f32(PI * u);
-                // Dual-harmonic glint (2.5-4.8 kHz) mimics steel wire sliding off fingernail/tortoiseshell edge
-                let n_phase = TWO_PI * u * 1.8;
-                shaped += (sin_f32(n_phase) + 0.45 * sin_f32(n_phase * 1.75)) * win * win * self.exc_nail_gain;
+                let n_phase = TWO_PI * u * (1.55 * self.exc_nail_freq_scale + 0.25);
+                let raw_nail = (sin_f32(n_phase) + 0.35 * sin_f32(n_phase * 1.65))
+                    * win
+                    * win
+                    * self.exc_nail_gain;
+                let nail_a = self.exc_lpf_a * 0.65;
+                self.exc_nail_lp_state = (1.0 - nail_a) * raw_nail + nail_a * self.exc_nail_lp_state;
+                shaped += self.exc_nail_lp_state;
                 self.exc_nail_samples -= 1;
+            } else if abs_f32(self.exc_nail_lp_state) > 1e-6 {
+                self.exc_nail_lp_state *= self.exc_lpf_a * 0.65;
+                shaped += self.exc_nail_lp_state;
             }
 
             // Pick-position comb filter: e_comb(n) = e(n) - 0.88 * e(n - beta * D)
@@ -1474,12 +1519,24 @@ impl PhysicalString {
         // Mode-selective body coupling boosts bridge radiation slightly when pitch hits A0/T(1,1)/B1.
         // + subtle C-infinity spruce bridge-plate 2nd-harmonic warmth on strong attacks (DC-blocked by BodyConvolver)
         let lin_bridge = (next_y * 0.76 + next_x * 0.24) * str_prof.bridge_admittance * (1.0 + body_couple * 0.35);
-        let raw_bridge = lin_bridge + 0.024 * lin_bridge * lin_bridge;
+        let raw_bridge = (lin_bridge + 0.024 * lin_bridge * lin_bridge) * mute_out_scale;
+        self.prev_bridge_out2 = self.prev_bridge_out;
         self.prev_bridge_out = raw_bridge;
+        if finish_hard_mute {
+            self.push_xfade_tail(1.0);
+            self.clear_waveguide();
+            self.active = false;
+            self.hard_mute_env = 1.0;
+            self.energy_sq_lp = 0.0;
+            self.energy_env = 0.0;
+        }
         let fade_tail = self.xfade_tail;
-        self.xfade_tail *= self.xfade_decay;
-        if abs_f32(self.xfade_tail) < 1e-6 {
+        let xr = self.xfade_decay;
+        self.xfade_tail = sanitize(xr * (self.xfade_tail + self.xfade_vel));
+        self.xfade_vel = sanitize(xr * self.xfade_vel);
+        if abs_f32(self.xfade_tail) < 1e-6 && abs_f32(self.xfade_vel) < 1e-6 {
             self.xfade_tail = 0.0;
+            self.xfade_vel = 0.0;
         }
         let bridge_force = raw_bridge + fade_tail + squeak_out + buzz_out + airborne_pick;
 

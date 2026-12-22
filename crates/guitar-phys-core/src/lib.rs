@@ -272,10 +272,12 @@ pub struct GuitarEngine {
     cc_damper_prev: f32,
     cc_pick_pos_override: Option<f32>,
 
-    // Per-sample smoothed gain, true-RMS optical leveler state, & cross-string wooden bridge bus
+    // Per-sample smoothed gain, true-RMS optical leveler + transparent fast-attack peak limiter, & bridge bus
     gain_smooth: f32,
     rms_sq_env: f32,
     comp_gain_smooth: f32,
+    peak_env: f32,
+    peak_gain_smooth: f32,
     last_bridge_bus: f32,
     last_string_lp: [f32; STRING_COUNT],
     // Precomputed sample-rate-calibrated engine coefficients (zero exp_f32 in process_block!)
@@ -284,6 +286,8 @@ pub struct GuitarEngine {
     rms_alpha: f32,
     gain_att: f32,
     gain_rel: f32,
+    peak_att: f32,
+    peak_rel: f32,
     body_dirty: bool,
     body_air_dirty: bool,
     body_fast_dirty: bool,
@@ -313,6 +317,8 @@ impl GuitarEngine {
             gain_smooth: 0.72,
             rms_sq_env: 0.0,
             comp_gain_smooth: 1.0,
+            peak_env: 0.0,
+            peak_gain_smooth: 1.0,
             last_bridge_bus: 0.0,
             last_string_lp: [0.0; STRING_COUNT],
             // Exact 48 kHz defaults; recalculated for any SR in `prepare()`
@@ -321,6 +327,8 @@ impl GuitarEngine {
             rms_alpha: 0.0007437,
             gain_att: 0.0011567,
             gain_rel: 0.00009469,
+            peak_att: 0.0257,
+            peak_rel: 0.000130,
             body_dirty: true,
             body_air_dirty: false,
             body_fast_dirty: false,
@@ -353,6 +361,8 @@ impl GuitarEngine {
         self.rms_alpha = 1.0 - exp_f32(-1.0 / (0.028 * sr).max(1.0));
         self.gain_att = 1.0 - exp_f32(-1.0 / (0.018 * sr).max(1.0));
         self.gain_rel = 1.0 - exp_f32(-1.0 / (0.220 * sr).max(1.0));
+        self.peak_att = 1.0 - exp_f32(-1.0 / (0.0004 * sr).max(1.0));
+        self.peak_rel = 1.0 - exp_f32(-1.0 / (0.160 * sr).max(1.0));
         for s in &mut self.strings {
             s.prepare(sr);
         }
@@ -362,6 +372,8 @@ impl GuitarEngine {
         self.allocator.reset();
         self.rms_sq_env = 0.0;
         self.comp_gain_smooth = 1.0;
+        self.peak_env = 0.0;
+        self.peak_gain_smooth = 1.0;
         self.last_bridge_bus = 0.0;
         self.last_string_lp = [0.0; STRING_COUNT];
     }
@@ -380,6 +392,8 @@ impl GuitarEngine {
         self.cc_pick_pos_override = None;
         self.rms_sq_env = 0.0;
         self.comp_gain_smooth = 1.0;
+        self.peak_env = 0.0;
+        self.peak_gain_smooth = 1.0;
         self.last_bridge_bus = 0.0;
         self.last_string_lp = [0.0; STRING_COUNT];
         self.gain_smooth = self.params.master_gain;
@@ -661,7 +675,7 @@ impl GuitarEngine {
                 let c = clamp(v, 0.0, 1.0);
                 if c >= 0.5 && self.cc_damper_prev < 0.5 {
                     for s in &mut self.strings {
-                        s.trigger_hard_mute(0.0055, 0.012);
+                        s.trigger_hard_mute(0.010, 0.0025);
                     }
                 }
                 self.cc_damper_prev = c;
@@ -721,10 +735,14 @@ impl GuitarEngine {
         let rms_alpha = self.rms_alpha;
         let gain_att = self.gain_att;
         let gain_rel = self.gain_rel;
+        let peak_att = self.peak_att;
+        let peak_rel = self.peak_rel;
         // RMS threshold = 0.11 (-19 dBFS RMS -> gentle musical optical glue on loud chords only)
         const RMS_THRESH_SQ: f32 = 0.11 * 0.11;
-        // Wide smooth C1-continuous safety ceiling (never flat-tops even on ff 6-string accented strums)
-        const SOFT_KNEE_T: f32 = 0.78;
+        // Transparent peak-limiter knee (0.4 ms attack / 160 ms slow release -> zero cycle ripple / zero IM buzz!)
+        const PEAK_THRESH: f32 = 0.70;
+        // Wide smooth C1-continuous emergency safety ceiling (never engages on normal or ff acoustic playing)
+        const SOFT_KNEE_T: f32 = 0.80;
         const SOFT_KNEE_CEIL: f32 = 0.94;
         const SOFT_KNEE_SPAN: f32 = SOFT_KNEE_CEIL - SOFT_KNEE_T;
 
@@ -779,13 +797,13 @@ impl GuitarEngine {
             let (bl, br) = self.body.process_sample_stereo(bridge_sum, bridge_tilt, tap_sum);
             self.gain_smooth += (target_gain - self.gain_smooth) * gain_alpha;
 
-            // Clean studio drive (ample linear transient headroom so even ff 6-string strums stay distortion-free)
-            let drive = self.gain_smooth * 0.78;
+            // Clean studio drive (ample linear transient headroom so even ff 6-string strums & high lead notes stay clean)
+            let drive = self.gain_smooth * 0.75;
             let dl = sanitize(bl * drive);
             let dr = sanitize(br * drive);
 
-            // Stereo-linked true-RMS energy integration (smooth across multiple bass periods -> zero IM buzz!)
-            let inst_sq = 0.5 * (dl * dl + dr * dr);
+            // Stereo-linked max-channel true-RMS energy integration (catches panned treble & bass peaks equally!)
+            let inst_sq = (dl * dl).max(dr * dr);
             self.rms_sq_env = sanitize(self.rms_sq_env + (inst_sq - self.rms_sq_env) * rms_alpha);
 
             // Gentle optical gain curve computed smoothly in power domain (no sqrt/log needed)
@@ -804,8 +822,24 @@ impl GuitarEngine {
             self.comp_gain_smooth += (target_comp_g - self.comp_gain_smooth) * g_rate;
 
             let makeup = self.comp_gain_smooth * 1.04;
-            out_l[i] = soft_ceil(sanitize(dl * makeup));
-            out_r[i] = soft_ceil(sanitize(dr * makeup));
+            let ml = sanitize(dl * makeup);
+            let mr = sanitize(dr * makeup);
+
+            // Transparent fast-attack (0.8 ms) / slow-release (160 ms) stereo peak leveler:
+            // Catches hot single-channel treble attacks before soft_ceil with ZERO bass-cycle ripple or overdrive crunch!
+            let inst_pk = abs_f32(ml).max(abs_f32(mr));
+            let p_rate = if inst_pk > self.peak_env { peak_att } else { peak_rel };
+            self.peak_env = sanitize(self.peak_env + (inst_pk - self.peak_env) * p_rate);
+            let target_pk_g = if self.peak_env > PEAK_THRESH {
+                clamp(PEAK_THRESH / self.peak_env, 0.45, 1.0)
+            } else {
+                1.0
+            };
+            let pg_rate = if target_pk_g < self.peak_gain_smooth { peak_att } else { peak_rel };
+            self.peak_gain_smooth += (target_pk_g - self.peak_gain_smooth) * pg_rate;
+
+            out_l[i] = soft_ceil(sanitize(ml * self.peak_gain_smooth));
+            out_r[i] = soft_ceil(sanitize(mr * self.peak_gain_smooth));
         }
     }
 }
@@ -1835,5 +1869,128 @@ mod tests {
                 sus_hf_ratio
             );
         }
+    }
+
+    #[test]
+    fn test_high_fret_melody_and_nylon_damper_zero_click_or_clip() {
+        // 1. High-fret chorus lead melody (E5 / F5 / G5 on string 1, Steel Fingerstyle OM) must stay
+        //    100% free of right-channel soft_ceil overdrive/clipping distortion.
+        let mut eng = Box::new(GuitarEngine::new(&PROFILE_STEEL_FINGERSTYLE));
+        eng.prepare(48_000.0, 128);
+        eng.reset(606);
+        eng.set_plain_parameter(GuitarParamId::FingerMix, 0.44);
+        eng.set_plain_parameter(GuitarParamId::PickPosition, 0.19);
+        eng.set_plain_parameter(GuitarParamId::PickHardness, 0.56);
+        eng.set_plain_parameter(GuitarParamId::BodyBrightness, 0.64);
+        eng.set_plain_parameter(GuitarParamId::FretBuzz, 0.08);
+        let melody = [(76.0f32, 12i32), (77.0, 13), (79.0, 15), (76.0, 12)];
+        let total = 48_000usize;
+        let mut l = vec![0.0f32; total];
+        let mut r = vec![0.0f32; total];
+        let mut pos = 0usize;
+        for (k, &(midi, fret)) in melody.iter().enumerate() {
+            let target = k * 10_800;
+            if target > pos {
+                eng.process_block(&mut l[pos..target], &mut r[pos..target]);
+                pos = target;
+            }
+            eng.handle_event(GuitarEvent::NoteOn {
+                event_id: (k + 1) as u64,
+                pitch_semitones: midi,
+                velocity: 0.94,
+                articulation: Articulation::Normal,
+                string: Some(1),
+                fret: Some(fret),
+                pick_direction: if k % 2 == 0 { PickDirection::Down } else { PickDirection::Up },
+                harmonic_node: 0,
+            });
+        }
+        eng.process_block(&mut l[pos..total], &mut r[pos..total]);
+        let mut peak = 0.0f32;
+        let mut sat = 0usize;
+        let mut max_d3 = 0.0f32;
+        for i in 3..total {
+            peak = peak.max(l[i].abs()).max(r[i].abs());
+            if l[i].abs() >= 0.92 || r[i].abs() >= 0.92 {
+                sat += 1;
+            }
+            let d3l = (l[i] - 3.0 * l[i - 1] + 3.0 * l[i - 2] - l[i - 3]).abs();
+            let d3r = (r[i] - 3.0 * r[i - 1] + 3.0 * r[i - 2] - r[i - 3]).abs();
+            max_d3 = max_d3.max(d3l).max(d3r);
+        }
+        assert_eq!(sat, 0, "high-fret lead melody hit saturation: peak={} sat={}", peak, sat);
+        assert!(max_d3 < 0.055, "high-fret lead melody had sharp transient distortion: max_d3={}", max_d3);
+
+        // 2. Nylon classical arpeggio + damper + fret change must have zero damper chop click and silky HF rolloff.
+        let mut neng = Box::new(GuitarEngine::new(&PROFILE_NYLON_CLASSICAL));
+        neng.prepare(48_000.0, 128);
+        neng.reset(1010);
+        neng.set_plain_parameter(GuitarParamId::FingerMix, 0.92);
+        neng.set_plain_parameter(GuitarParamId::PickNoise, 0.05);
+        neng.set_plain_parameter(GuitarParamId::FretBuzz, 0.05);
+        neng.set_plain_parameter(GuitarParamId::RoomMix, 0.50);
+        let ntot = 48_000usize;
+        let mut nl = vec![0.0f32; ntot];
+        let mut nr = vec![0.0f32; ntot];
+        // Ringing bass E2 + melody A4
+        neng.handle_event(GuitarEvent::NoteOn {
+            event_id: 1,
+            pitch_semitones: 40.0,
+            velocity: 0.80,
+            articulation: Articulation::LetRing,
+            string: Some(6),
+            fret: Some(0),
+            pick_direction: PickDirection::Thumb,
+            harmonic_node: 0,
+        });
+        neng.handle_event(GuitarEvent::NoteOn {
+            event_id: 2,
+            pitch_semitones: 69.0,
+            velocity: 0.82,
+            articulation: Articulation::LetRing,
+            string: Some(1),
+            fret: Some(5),
+            pick_direction: PickDirection::Finger,
+            harmonic_node: 0,
+        });
+        neng.process_block(&mut nl[..14_400], &mut nr[..14_400]);
+        // Same-string fret change A4 -> G4 while ringing
+        neng.handle_event(GuitarEvent::NoteOn {
+            event_id: 3,
+            pitch_semitones: 67.0,
+            velocity: 0.80,
+            articulation: Articulation::LetRing,
+            string: Some(1),
+            fret: Some(3),
+            pick_direction: PickDirection::Finger,
+            harmonic_node: 0,
+        });
+        neng.process_block(&mut nl[14_400..28_800], &mut nr[14_400..28_800]);
+        // Damper while bass + treble are ringing loudly
+        neng.handle_event(GuitarEvent::ControllerDamper(1.0));
+        neng.process_block(&mut nl[28_800..ntot], &mut nr[28_800..ntot]);
+
+        // Verify zero damper chop click in [28_800..30_500]
+        let mut damper_d3 = 0.0f32;
+        for i in 28_803..30_500 {
+            let d3l = (nl[i] - 3.0 * nl[i - 1] + 3.0 * nl[i - 2] - nl[i - 3]).abs();
+            let d3r = (nr[i] - 3.0 * nr[i - 1] + 3.0 * nr[i - 2] - nr[i - 3]).abs();
+            damper_d3 = damper_d3.max(d3l).max(d3r);
+        }
+        assert!(damper_d3 < 0.0012, "nylon damper created audible click: damper_d3={}", damper_d3);
+
+        // Verify silky nylon sustain (no metallic 3-6 kHz wire ring) in A4 sustain [4800..12000]
+        let mut d2_sq = 0.0f32;
+        let mut sig_sq = 0.0f32;
+        for i in 4800..12_000 {
+            let m0 = 0.5 * (nl[i] + nr[i]);
+            let m1 = 0.5 * (nl[i - 1] + nr[i - 1]);
+            let m2 = 0.5 * (nl[i - 2] + nr[i - 2]);
+            let d2 = m0 - 2.0 * m1 + m2;
+            d2_sq += d2 * d2;
+            sig_sq += m0 * m0;
+        }
+        let nylon_hf = (d2_sq / (sig_sq + 1e-12)).sqrt();
+        assert!(nylon_hf < 0.015, "nylon A4 sustain had excessive HF wire ring: d2/rms={}", nylon_hf);
     }
 }

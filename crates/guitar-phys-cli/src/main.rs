@@ -1040,9 +1040,9 @@ fn render_10_nylon_classical_etude(out_dir: &Path) {
             eng.set_plain_parameter(GuitarParamId::FingerMix, 0.92);
             eng.set_plain_parameter(GuitarParamId::PickPosition, 0.28);
             eng.set_plain_parameter(GuitarParamId::PickHardness, 0.34);
-            eng.set_plain_parameter(GuitarParamId::PickNoise, 0.10);
-            eng.set_plain_parameter(GuitarParamId::FretBuzz, 0.06);
-            eng.set_plain_parameter(GuitarParamId::SqueakLevel, 0.12);
+            eng.set_plain_parameter(GuitarParamId::PickNoise, 0.05);
+            eng.set_plain_parameter(GuitarParamId::FretBuzz, 0.05);
+            eng.set_plain_parameter(GuitarParamId::SqueakLevel, 0.08);
             eng.set_plain_parameter(GuitarParamId::StringDamping, 0.28);
             eng.set_plain_parameter(GuitarParamId::Inharmonicity, 0.14);
             eng.set_plain_parameter(GuitarParamId::BodySize, 0.52);
@@ -1150,9 +1150,12 @@ fn main() {
     render_09_warm_solo_fingerstyle(out_dir);
     render_10_nylon_classical_etude(out_dir);
 
-    let default_song = Path::new("../vscode-guitar-dsl/samples/sample_gozen0jino_page.guitardsl");
-    if default_song.exists() {
-        song_guitardsl::render_gozen0jino_page(default_song, out_dir, strum_params);
+    let local_song = Path::new("samples/sample_gozen0jino_page.guitardsl");
+    let external_song = Path::new("../vscode-guitar-dsl/samples/sample_gozen0jino_page.guitardsl");
+    if local_song.exists() {
+        song_guitardsl::render_gozen0jino_page(local_song, out_dir, strum_params);
+    } else if external_song.exists() {
+        song_guitardsl::render_gozen0jino_page(external_song, out_dir, strum_params);
     }
     println!("Done. Files written to {}/", out_dir.display());
 }
