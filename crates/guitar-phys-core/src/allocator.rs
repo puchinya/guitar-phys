@@ -75,4 +75,43 @@ impl StringAllocator {
             (STRING_COUNT - 1, 0)
         }
     }
+
+    /// Polyphonic fallback allocator (`string_mode = poly_fallback`):
+    /// Prefers an idle fretboard-feasible string first; if all feasible strings are busy,
+    /// allocates any currently idle string closest in open pitch to avoid voice stealing on
+    /// dense keyboard/MIDI chords.
+    pub fn choose_poly_fallback(
+        &mut self,
+        pitch_semitones: f32,
+        open_midi: &[f32; STRING_COUNT],
+        active_mask: u8,
+        max_fret: i32,
+    ) -> (usize, i32) {
+        let (s_strict, f_strict) = self.choose(pitch_semitones, open_midi, active_mask, max_fret);
+        if (active_mask & (1u8 << s_strict)) == 0 {
+            return (s_strict, f_strict);
+        }
+        // All feasible strings are busy -> pick the nearest inactive string to avoid cutting off active voices
+        let mut best_idle: Option<(f32, usize, i32)> = None;
+        for s in 0..STRING_COUNT {
+            if (active_mask & (1u8 << s)) != 0 {
+                continue;
+            }
+            let rel = pitch_semitones - open_midi[s];
+            let dist = if rel < 0.0 { -rel } else { rel };
+            let fret = ((rel + 0.5) as i32).clamp(0, max_fret);
+            let better = match best_idle {
+                None => true,
+                Some((d, _, _)) => dist < d,
+            };
+            if better {
+                best_idle = Some((dist, s, fret));
+            }
+        }
+        if let Some((_, s, fret)) = best_idle {
+            self.last_fret[s] = fret;
+            return (s, fret);
+        }
+        (s_strict, f_strict)
+    }
 }

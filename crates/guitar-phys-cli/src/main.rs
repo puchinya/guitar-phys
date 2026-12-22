@@ -5,7 +5,8 @@ use std::io::{BufWriter, Write};
 use std::path::Path;
 
 use guitar_phys_core::generated_profiles::{
-    PROFILE_STEEL_BRIGHT_PICK, PROFILE_STEEL_DREADNOUGHT, PROFILE_STEEL_FINGERSTYLE,
+    PROFILE_NYLON_CLASSICAL, PROFILE_STEEL_BRIGHT_PICK, PROFILE_STEEL_DREADNOUGHT,
+    PROFILE_STEEL_FINGERSTYLE,
 };
 use guitar_phys_core::math::Rng;
 use guitar_phys_core::profile::GuitarProfile;
@@ -241,15 +242,18 @@ impl Timeline {
         let mut ei = 0usize;
         let mut pos = 0usize;
         while pos < total_samples {
-            let block_end = (pos + BLOCK_SIZE).min(total_samples);
-            for i in pos..block_end {
-                while ei < self.events.len() && self.events[ei].sample <= i {
-                    engine.handle_event(self.events[ei].event);
-                    ei += 1;
-                }
-                engine.process_block(&mut out_l[i..=i], &mut out_r[i..=i]);
+            while ei < self.events.len() && self.events[ei].sample <= pos {
+                engine.handle_event(self.events[ei].event);
+                ei += 1;
             }
-            pos = block_end;
+            let next_ev = if ei < self.events.len() {
+                self.events[ei].sample
+            } else {
+                total_samples
+            };
+            let seg_end = next_ev.min(pos + BLOCK_SIZE).min(total_samples).max(pos + 1);
+            engine.process_block(&mut out_l[pos..seg_end], &mut out_r[pos..seg_end]);
+            pos = seg_end;
         }
         (out_l, out_r)
     }
@@ -968,6 +972,85 @@ fn render_09_warm_solo_fingerstyle(out_dir: &Path) {
     save_and_report(out_dir, "09_warm_solo_fingerstyle.wav", &l, &r);
 }
 
+fn render_10_nylon_classical_etude(out_dir: &Path) {
+    // Expressive Spanish/Classical guitar arpeggio etude (A minor, 78 BPM, 3/4)
+    // Showcases the fan-braced Nylon Classical Concert model (warm cedar top, low-inharmonicity nylon strings,
+    // singing melody on string 1 with thumb bass on strings 5-6 and lush concert studio ambience).
+    let mut tl = Timeline::new();
+    let mut rng = Rng::new(0x10C1_A551_0078);
+    let bpm = 78.0f32;
+    let eighth = 30.0 / bpm;
+    let mut t = 0.28f32;
+
+    let mut pluck = |tl: &mut Timeline, time: f32, s: u8, f: i32, vel: f32, art: Articulation, dir: PickDirection| {
+        let dt = rng.next_bipolar() * 0.005;
+        let dv = 1.0 + rng.next_bipolar() * 0.04;
+        tl.note((time + dt).max(0.0), None, s, f, (vel * dv).clamp(0.30, 0.94), art, dir)
+    };
+
+    // 4-bar classical arpeggio progression (Am -> Dm -> E7 -> Am -> Fmaj7 -> Dm -> E7 -> Am)
+    // Pattern per 3/4 bar (6 eighth notes): p+a (bass+melody), i, m, a, m, i
+    let bars: [(u8, i32, (u8, i32), (u8, i32), (u8, i32), (u8, i32)); 8] = [
+        // (bass_s, bass_f, top1, inner_i, inner_m, top2)
+        (5, 0, (1, 0), (3, 2), (2, 1), (1, 0)), // Am: E4
+        (5, 0, (1, 5), (3, 2), (2, 1), (1, 3)), // Am: A4 -> G4
+        (4, 0, (1, 1), (3, 2), (2, 3), (1, 0)), // Dm: F4 -> E4
+        (6, 0, (1, 4), (3, 1), (2, 0), (1, 0)), // E7: G#4 -> E4
+        (6, 1, (1, 5), (3, 2), (2, 1), (1, 3)), // F: A4 -> G4
+        (4, 0, (1, 5), (3, 2), (2, 3), (1, 1)), // Dm: A4 -> F4
+        (6, 0, (1, 0), (3, 1), (2, 0), (2, 3)), // E7: E4 -> D4
+        (5, 0, (1, 0), (3, 2), (2, 1), (2, 1)), // Am resolution
+    ];
+
+    for (b_idx, &(bs, bf, t1, ii, im, t2)) in bars.iter().enumerate() {
+        let step_t = if b_idx == 7 { eighth * 1.15 } else { eighth };
+        pluck(&mut tl, t, bs, bf, 0.78, Articulation::LetRing, PickDirection::Thumb);
+        pluck(&mut tl, t + 0.010, t1.0, t1.1, 0.80, Articulation::LetRing, PickDirection::Finger);
+        pluck(&mut tl, t + step_t * 1.0, ii.0, ii.1, 0.50, Articulation::LetRing, PickDirection::Finger);
+        pluck(&mut tl, t + step_t * 2.0, im.0, im.1, 0.52, Articulation::LetRing, PickDirection::Finger);
+        let mel_id = pluck(&mut tl, t + step_t * 3.0, t2.0, t2.1, 0.76, Articulation::LetRing, PickDirection::Finger);
+        if b_idx == 1 || b_idx == 3 || b_idx == 4 {
+            tl.push_sec(t + step_t * 3.3, GuitarEvent::Vibrato { event_id: mel_id, depth_norm: 0.42 });
+            tl.push_sec(t + step_t * 5.8, GuitarEvent::Vibrato { event_id: mel_id, depth_norm: 0.0 });
+        }
+        pluck(&mut tl, t + step_t * 4.0, im.0, im.1, 0.48, Articulation::LetRing, PickDirection::Finger);
+        pluck(&mut tl, t + step_t * 5.0, ii.0, ii.1, 0.46, Articulation::LetRing, PickDirection::Finger);
+        t += step_t * 6.0;
+    }
+
+    // Lush final rolled Am chord with thumb + finger bloom
+    let am_roll: [(u8, i32, f32, PickDirection); 5] = [
+        (5, 0, 0.80, PickDirection::Thumb),
+        (4, 2, 0.62, PickDirection::Thumb),
+        (3, 2, 0.66, PickDirection::Finger),
+        (2, 1, 0.70, PickDirection::Finger),
+        (1, 0, 0.78, PickDirection::Finger),
+    ];
+    for (idx, &(s, f, vel, dir)) in am_roll.iter().enumerate() {
+        pluck(&mut tl, t + (idx as f32) * 0.048, s, f, vel, Articulation::LetRing, dir);
+    }
+
+    let (l, r) = tl.render(
+        &PROFILE_NYLON_CLASSICAL,
+        |eng| {
+            eng.set_plain_parameter(GuitarParamId::FingerMix, 0.92);
+            eng.set_plain_parameter(GuitarParamId::PickPosition, 0.28);
+            eng.set_plain_parameter(GuitarParamId::PickHardness, 0.34);
+            eng.set_plain_parameter(GuitarParamId::PickNoise, 0.10);
+            eng.set_plain_parameter(GuitarParamId::Inharmonicity, 0.14);
+            eng.set_plain_parameter(GuitarParamId::BodySize, 0.52);
+            eng.set_plain_parameter(GuitarParamId::BodyMix, 0.84);
+            eng.set_plain_parameter(GuitarParamId::BodyAirResonance, 0.56);
+            eng.set_plain_parameter(GuitarParamId::BodyBrightness, 0.48);
+            eng.set_plain_parameter(GuitarParamId::RoomMix, 0.52);
+            eng.set_plain_parameter(GuitarParamId::RoomSize, 0.62);
+            eng.set_plain_parameter(GuitarParamId::StereoWidth, 0.64);
+        },
+        t + 4.4,
+    );
+    save_and_report(out_dir, "10_nylon_classical_etude.wav", &l, &r);
+}
+
 fn parse_strum_cli_args(args: &[String]) -> (Option<String>, StrumParams) {
     let mut song_only: Option<String> = None;
     let mut sp = StrumParams::default();
@@ -1058,6 +1141,7 @@ fn main() {
     render_07_classic_16beat_strum(out_dir, strum_params);
     render_08_classic_8beat_syncopation(out_dir, strum_params);
     render_09_warm_solo_fingerstyle(out_dir);
+    render_10_nylon_classical_etude(out_dir);
 
     let default_song = Path::new("../vscode-guitar-dsl/samples/sample_gozen0jino_page.guitardsl");
     if default_song.exists() {

@@ -237,7 +237,8 @@ const r2 = runRender(1);
 assert.ok(bytesEqual(new Uint8Array(r1.outSamplesL.buffer), new Uint8Array(r2.outSamplesL.buffer)), "WASM output must be bit-deterministic");
 const rFinger = runRender(2);
 const rBright = runRender(3);
+const rNylon = runRender(4);
 
 console.log(
-  `PASS: guitar-phys.wasm ABI 1.0 conformance (${wasmBytes.length} bytes, 0 imports, peak=${r1.peak.toFixed(4)}, finger=${rFinger.peak.toFixed(4)}, bright=${rBright.peak.toFixed(4)})`
+  `PASS: guitar-phys.wasm ABI 1.0 conformance (${wasmBytes.length} bytes, 0 imports, peak=${r1.peak.toFixed(4)}, finger=${rFinger.peak.toFixed(4)}, bright=${rBright.peak.toFixed(4)}, nylon=${rNylon.peak.toFixed(4)})`
 );

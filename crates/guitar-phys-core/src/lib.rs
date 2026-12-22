@@ -2,7 +2,6 @@
 
 pub mod allocator;
 pub mod body_convolver;
-pub mod body_modal;
 pub mod generated_body_irs;
 pub mod generated_profiles;
 pub mod math;
@@ -89,6 +88,8 @@ pub enum GuitarParamId {
     StrumUpStrings = 31,
     StrumHumanize = 32,
     ChordChangeGap = 33,
+    RoomMix = 34,
+    RoomSize = 35,
 }
 
 impl GuitarParamId {
@@ -127,6 +128,8 @@ impl GuitarParamId {
             31 => Some(Self::StrumUpStrings),
             32 => Some(Self::StrumHumanize),
             33 => Some(Self::ChordChangeGap),
+            34 => Some(Self::RoomMix),
+            35 => Some(Self::RoomSize),
             _ => None,
         }
     }
@@ -207,6 +210,8 @@ struct EngineParameters {
     vibrato_rate: f32,
     vibrato_depth: f32,
     strum: StrumParams,
+    room_mix: f32,
+    room_size: f32,
 }
 
 impl EngineParameters {
@@ -239,6 +244,8 @@ impl EngineParameters {
             vibrato_rate: 5.4,
             vibrato_depth: 22.0,
             strum: StrumParams::default_const(),
+            room_mix: 0.35,
+            room_size: 0.45,
         }
     }
 }
@@ -271,7 +278,15 @@ pub struct GuitarEngine {
     comp_gain_smooth: f32,
     last_bridge_bus: f32,
     last_string_lp: [f32; STRING_COUNT],
+    // Precomputed sample-rate-calibrated engine coefficients (zero exp_f32 in process_block!)
+    symp_lp_a: f32,
+    gain_alpha: f32,
+    rms_alpha: f32,
+    gain_att: f32,
+    gain_rel: f32,
     body_dirty: bool,
+    body_air_dirty: bool,
+    body_fast_dirty: bool,
 }
 
 impl GuitarEngine {
@@ -300,7 +315,15 @@ impl GuitarEngine {
             comp_gain_smooth: 1.0,
             last_bridge_bus: 0.0,
             last_string_lp: [0.0; STRING_COUNT],
+            // Exact 48 kHz defaults; recalculated for any SR in `prepare()`
+            symp_lp_a: 0.88307,
+            gain_alpha: 0.010417,
+            rms_alpha: 0.0007437,
+            gain_att: 0.0011567,
+            gain_rel: 0.00009469,
             body_dirty: true,
+            body_air_dirty: false,
+            body_fast_dirty: false,
         }
     }
 
@@ -324,8 +347,14 @@ impl GuitarEngine {
 
     pub fn prepare(&mut self, sample_rate: f32, _max_frames: usize) {
         self.sample_rate = clamp(sample_rate, 8_000.0, 192_000.0);
+        let sr = self.sample_rate;
+        self.symp_lp_a = math::one_pole_coeff(950.0, sr);
+        self.gain_alpha = 1.0 - math::one_pole_coeff(80.0, sr);
+        self.rms_alpha = 1.0 - exp_f32(-1.0 / (0.028 * sr).max(1.0));
+        self.gain_att = 1.0 - exp_f32(-1.0 / (0.018 * sr).max(1.0));
+        self.gain_rel = 1.0 - exp_f32(-1.0 / (0.220 * sr).max(1.0));
         for s in &mut self.strings {
-            s.prepare(self.sample_rate);
+            s.prepare(sr);
         }
         self.sync_open_pitches();
         self.body.reset();
@@ -368,7 +397,7 @@ impl GuitarEngine {
             GuitarParamId::MasterGain => self.params.master_gain = clamp(v, 0.0, 1.0),
             GuitarParamId::GuitarModel => {
                 let idx = (v + 0.5) as i32;
-                self.params.guitar_model = idx.clamp(0, 2);
+                self.params.guitar_model = idx.clamp(0, 3);
                 if let Some(p) = profile_by_id((self.params.guitar_model + 1) as u32) {
                     self.profile = p;
                     self.body_dirty = true;
@@ -404,23 +433,23 @@ impl GuitarEngine {
             }
             GuitarParamId::BodyMix => {
                 self.params.body_mix = clamp(v, 0.0, 1.0);
-                self.body_dirty = true;
+                self.body_fast_dirty = true;
             }
             GuitarParamId::BodyAirResonance => {
                 self.params.body_air_resonance = clamp(v, 0.0, 1.0);
-                self.body_dirty = true;
+                self.body_air_dirty = true;
             }
             GuitarParamId::BodyBrightness => {
                 self.params.body_brightness = clamp(v, 0.0, 1.0);
-                self.body_dirty = true;
+                self.body_fast_dirty = true;
             }
             GuitarParamId::StereoWidth => {
                 self.params.stereo_width = clamp(v, 0.0, 1.0);
-                self.body_dirty = true;
+                self.body_fast_dirty = true;
             }
             GuitarParamId::MicBlend => {
                 self.params.mic_blend = clamp(v, 0.0, 1.0);
-                self.body_dirty = true;
+                self.body_fast_dirty = true;
             }
             GuitarParamId::VibratoRate => self.params.vibrato_rate = clamp(v, 1.0, 10.0),
             GuitarParamId::VibratoDepth => self.params.vibrato_depth = clamp(v, 0.0, 80.0),
@@ -433,6 +462,14 @@ impl GuitarEngine {
             }
             GuitarParamId::StrumHumanize => self.params.strum.strum_humanize = clamp(v, 0.0, 1.0),
             GuitarParamId::ChordChangeGap => self.params.strum.chord_change_gap = clamp(v, 0.0, 1.0),
+            GuitarParamId::RoomMix => {
+                self.params.room_mix = clamp(v, 0.0, 1.0);
+                self.body_fast_dirty = true;
+            }
+            GuitarParamId::RoomSize => {
+                self.params.room_size = clamp(v, 0.0, 1.0);
+                self.body_dirty = true;
+            }
         }
     }
 
@@ -480,8 +517,12 @@ impl GuitarEngine {
             self.params.body_brightness,
             self.params.stereo_width,
             self.params.mic_blend,
+            self.params.room_mix,
+            self.params.room_size,
         );
         self.body_dirty = false;
+        self.body_air_dirty = false;
+        self.body_fast_dirty = false;
     }
 
     fn find_string_by_event(&self, event_id: u64) -> Option<usize> {
@@ -519,6 +560,13 @@ impl GuitarEngine {
                         let clamped_f = f.clamp(0, max_fret);
                         self.allocator.record_fret(idx, clamped_f);
                         (idx, clamped_f)
+                    } else if self.params.string_mode == 1 {
+                        self.allocator.choose_poly_fallback(
+                            pitch_semitones,
+                            &open,
+                            self.active_string_mask(),
+                            max_fret,
+                        )
                     } else {
                         self.allocator.choose(
                             pitch_semitones,
@@ -527,6 +575,13 @@ impl GuitarEngine {
                             max_fret,
                         )
                     }
+                } else if self.params.string_mode == 1 {
+                    self.allocator.choose_poly_fallback(
+                        pitch_semitones,
+                        &open,
+                        self.active_string_mask(),
+                        max_fret,
+                    )
                 } else {
                     self.allocator.choose(
                         pitch_semitones,
@@ -620,8 +675,29 @@ impl GuitarEngine {
     pub fn process_block(&mut self, out_l: &mut [f32], out_r: &mut [f32]) {
         if self.body_dirty {
             self.reconfigure_body();
+        } else {
+            if self.body_air_dirty {
+                self.body.update_air_filter(self.params.body_size, self.params.body_air_resonance);
+                self.body_air_dirty = false;
+            }
+            if self.body_fast_dirty {
+                self.body.set_fast_params(
+                    self.params.body_mix,
+                    self.params.body_brightness,
+                    self.params.stereo_width,
+                    self.params.mic_blend,
+                    self.params.room_mix,
+                );
+                self.body_fast_dirty = false;
+            }
         }
         let frames = out_l.len().min(out_r.len());
+        let size_freq_scale = 1.0 + (0.55 - clamp(self.params.body_size, 0.0, 1.0)) * 0.24;
+        let body_modes_hz = [
+            self.profile.body.mode_freq_hz[0] * size_freq_scale,
+            self.profile.body.mode_freq_hz[1] * size_freq_scale,
+            self.profile.body.mode_freq_hz[2] * size_freq_scale,
+        ];
         let gp = GlobalStringParams {
             string_damping: self.params.string_damping,
             inharmonicity: self.params.inharmonicity,
@@ -634,16 +710,17 @@ impl GuitarEngine {
             vibrato_depth_cents: self.params.vibrato_depth,
             cc_palm_mute: self.cc_palm_mute,
             cc_let_ring: self.cc_let_ring,
+            body_modes_hz,
         };
         let symp_gain = self.profile.bridge.sympathetic_return * self.params.sympathetic_level;
-        let symp_lp_a = math::one_pole_coeff(950.0, self.sample_rate);
+        let symp_lp_a = self.symp_lp_a;
         let target_gain = self.params.master_gain;
-        let gain_alpha = 1.0 - math::one_pole_coeff(80.0, self.sample_rate);
+        let gain_alpha = self.gain_alpha;
         // Ultra-clean true-RMS optical acoustic leveler (28 ms RMS integration -> ZERO bass-cycle ripple,
         // ZERO intermodulation sizzle; smooth 18 ms attack / 220 ms release preserves pristine acoustic clarity).
-        let rms_alpha = 1.0 - exp_f32(-1.0 / (0.028 * self.sample_rate).max(1.0));
-        let gain_att = 1.0 - exp_f32(-1.0 / (0.018 * self.sample_rate).max(1.0));
-        let gain_rel = 1.0 - exp_f32(-1.0 / (0.220 * self.sample_rate).max(1.0));
+        let rms_alpha = self.rms_alpha;
+        let gain_att = self.gain_att;
+        let gain_rel = self.gain_rel;
         // RMS threshold = 0.11 (-19 dBFS RMS -> gentle musical optical glue on loud chords only)
         const RMS_THRESH_SQ: f32 = 0.11 * 0.11;
         const SOFT_KNEE_T: f32 = 0.86;
@@ -662,8 +739,13 @@ impl GuitarEngine {
             }
         }
 
+        // Per-string physical spatial bias along bridge saddle:
+        // String 1 (index 0, treble E4) -> +1.0 (12F/treble mic R), String 6 (index 5, bass E2) -> -1.0 (soundhole mic L)
+        const STRING_PAN: [f32; STRING_COUNT] = [1.0, 0.6, 0.2, -0.2, -0.6, -1.0];
+
         for i in 0..frames {
             let mut bridge_sum = 0.0f32;
+            let mut bridge_tilt = 0.0f32;
             let mut tap_sum = 0.0f32;
             let total_lp = self.last_bridge_bus;
 
@@ -680,6 +762,7 @@ impl GuitarEngine {
                 self.last_string_lp[s] =
                     sanitize((1.0 - symp_lp_a) * bf + symp_lp_a * self.last_string_lp[s]);
                 bridge_sum += bf;
+                bridge_tilt += bf * STRING_PAN[s];
                 tap_sum += tap;
             }
             // Low-passed wooden bridge bus for warm, musical sympathetic string resonance (zero HF feedback)
@@ -692,7 +775,7 @@ impl GuitarEngine {
                     + self.last_string_lp[5],
             );
 
-            let (bl, br) = self.body.process_sample(bridge_sum, tap_sum);
+            let (bl, br) = self.body.process_sample_stereo(bridge_sum, bridge_tilt, tap_sum);
             self.gain_smooth += (target_gain - self.gain_smooth) * gain_alpha;
 
             // Clean studio drive (leaves ample headroom so even 6-string ff strums stay 100% linear & sizzle-free)
@@ -729,7 +812,9 @@ impl GuitarEngine {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::generated_profiles::{PROFILE_STEEL_BRIGHT_PICK, PROFILE_STEEL_FINGERSTYLE};
+    use crate::generated_profiles::{
+        PROFILE_NYLON_CLASSICAL, PROFILE_STEEL_BRIGHT_PICK, PROFILE_STEEL_FINGERSTYLE,
+    };
 
     fn render_single_note(
         profile: &'static GuitarProfile,
@@ -898,7 +983,12 @@ mod tests {
 
     #[test]
     fn test_all_factory_profiles_load() {
-        for p in [&PROFILE_STEEL_DREADNOUGHT, &PROFILE_STEEL_FINGERSTYLE, &PROFILE_STEEL_BRIGHT_PICK] {
+        for p in [
+            &PROFILE_STEEL_DREADNOUGHT,
+            &PROFILE_STEEL_FINGERSTYLE,
+            &PROFILE_STEEL_BRIGHT_PICK,
+            &PROFILE_NYLON_CLASSICAL,
+        ] {
             let (l, _) = render_single_note(p, 55.0, 3, 0.8, Articulation::Normal, 2048);
             let peak = l.iter().fold(0.0f32, |m, &x| m.max(x.abs()));
             assert!(peak > 0.01);
@@ -1272,5 +1362,258 @@ mod tests {
                 prev_db = db;
             }
         }
+    }
+
+    #[test]
+    fn test_package_a_fret_buzz_and_per_string_stereo() {
+        // 1. High fret_buzz on a hard low-E attack produces measurable smooth HF buzz difference vs fret_buzz=0
+        let render_buzz = |buzz: f32| -> Vec<f32> {
+            let mut eng = GuitarEngine::new(&PROFILE_STEEL_DREADNOUGHT);
+            eng.prepare(48_000.0, 128);
+            eng.reset(55);
+            eng.set_plain_parameter(GuitarParamId::FretBuzz, buzz);
+            eng.handle_event(GuitarEvent::NoteOn {
+                event_id: 1,
+                pitch_semitones: 40.0,
+                velocity: 1.0,
+                articulation: Articulation::Accent,
+                string: Some(6),
+                fret: Some(0),
+                pick_direction: PickDirection::Down,
+                harmonic_node: 0,
+            });
+            let mut l = vec![0.0f32; 4800];
+            let mut r = vec![0.0f32; 4800];
+            eng.process_block(&mut l, &mut r);
+            l
+        };
+        let b0 = render_buzz(0.0);
+        let b1 = render_buzz(0.95);
+        let diff_rms = (b0.iter().zip(b1.iter()).map(|(a, b)| (a - b).powi(2)).sum::<f32>() / b0.len() as f32).sqrt();
+        assert!(diff_rms > 1e-4, "fret_buzz=0.95 had no audible effect: diff_rms={}", diff_rms);
+
+        // 2. Per-string stereo bias: string 6 (bass) leans slightly more L than string 1 (treble)
+        let pan_ratio = |string: u8, pitch: f32| -> f32 {
+            let mut eng = GuitarEngine::new(&PROFILE_STEEL_DREADNOUGHT);
+            eng.prepare(48_000.0, 128);
+            eng.reset(11);
+            eng.set_plain_parameter(GuitarParamId::StereoWidth, 0.85);
+            eng.set_plain_parameter(GuitarParamId::BodyMix, 0.0); // Isolate direct saddle spatial bias cleanly
+            eng.handle_event(GuitarEvent::NoteOn {
+                event_id: 1,
+                pitch_semitones: pitch,
+                velocity: 0.8,
+                articulation: Articulation::Normal,
+                string: Some(string),
+                fret: Some(0),
+                pick_direction: PickDirection::Down,
+                harmonic_node: 0,
+            });
+            let mut l = vec![0.0f32; 4800];
+            let mut r = vec![0.0f32; 4800];
+            eng.process_block(&mut l, &mut r);
+            let el: f32 = l.iter().map(|x| x * x).sum();
+            let er: f32 = r.iter().map(|x| x * x).sum();
+            (er - el) / (er + el + 1e-12)
+        };
+        let pan_s6 = pan_ratio(6, 40.0);
+        let pan_s1 = pan_ratio(1, 64.0);
+        assert!(
+            pan_s1 > pan_s6 + 0.10,
+            "expected string 1 to pan right of string 6: s1={:.3}, s6={:.3}",
+            pan_s1,
+            pan_s6
+        );
+    }
+
+    #[test]
+    fn test_package_b_harmonics_nodes_and_release_velocity() {
+        // Verify expanded harmonic nodes (12F, 7F, 5F, 4F/9F) all sound cleanly and stay bounded
+        for &node in &[12i32, 7, 5, 4, 9, 3] {
+            let mut eng = GuitarEngine::new(&PROFILE_STEEL_DREADNOUGHT);
+            eng.prepare(48_000.0, 128);
+            eng.handle_event(GuitarEvent::NoteOn {
+                event_id: 1,
+                pitch_semitones: 50.0,
+                velocity: 0.8,
+                articulation: Articulation::Harmonic,
+                string: Some(4),
+                fret: Some(node),
+                pick_direction: PickDirection::Finger,
+                harmonic_node: node,
+            });
+            let mut l = vec![0.0f32; 4800];
+            let mut r = vec![0.0f32; 4800];
+            eng.process_block(&mut l, &mut r);
+            let peak = l.iter().fold(0.0f32, |m, &x| m.max(x.abs()));
+            assert!(peak > 0.01 && peak < 0.95, "harmonic node {} peak={}", node, peak);
+        }
+
+        // Fast release_velocity damps quicker than gentle release_velocity
+        let release_tail_rms = |rvel: f32| -> f32 {
+            let mut eng = GuitarEngine::new(&PROFILE_STEEL_DREADNOUGHT);
+            eng.prepare(48_000.0, 128);
+            eng.reset(88);
+            eng.set_plain_parameter(GuitarParamId::RoomMix, 0.0);
+            eng.set_plain_parameter(GuitarParamId::BodyMix, 0.0);
+            eng.handle_event(GuitarEvent::NoteOn {
+                event_id: 1,
+                pitch_semitones: 48.0,
+                velocity: 0.85,
+                articulation: Articulation::Normal,
+                string: Some(5),
+                fret: Some(3),
+                pick_direction: PickDirection::Down,
+                harmonic_node: 0,
+            });
+            let mut l = vec![0.0f32; 4800];
+            let mut r = vec![0.0f32; 4800];
+            eng.process_block(&mut l, &mut r);
+            eng.handle_event(GuitarEvent::NoteOff {
+                event_id: 1,
+                release_velocity: rvel,
+            });
+            let mut tail_l = vec![0.0f32; 4800];
+            let mut tail_r = vec![0.0f32; 4800];
+            eng.process_block(&mut tail_l, &mut tail_r);
+            (tail_l[1800..3600].iter().map(|x| x * x).sum::<f32>() / 1800.0).sqrt()
+        };
+        let fast_rms = release_tail_rms(0.95);
+        let soft_rms = release_tail_rms(0.15);
+        assert!(
+            fast_rms < soft_rms * 0.75,
+            "expected brisk release to damp faster: fast={} soft={}",
+            fast_rms,
+            soft_rms
+        );
+    }
+
+    #[test]
+    fn test_package_c_room_mix_and_nylon_warmth() {
+        // 1. room_mix = 0.0 has much quieter late tail (>150ms after damper) than room_mix = 0.9
+        let room_tail_rms = |room_mix: f32, room_size: f32| -> f32 {
+            let mut eng = GuitarEngine::new(&PROFILE_STEEL_DREADNOUGHT);
+            eng.prepare(48_000.0, 128);
+            eng.reset(19);
+            eng.set_plain_parameter(GuitarParamId::RoomMix, room_mix);
+            eng.set_plain_parameter(GuitarParamId::RoomSize, room_size);
+            eng.handle_event(GuitarEvent::NoteOn {
+                event_id: 1,
+                pitch_semitones: 55.0,
+                velocity: 0.9,
+                articulation: Articulation::Normal,
+                string: Some(3),
+                fret: Some(0),
+                pick_direction: PickDirection::Down,
+                harmonic_node: 0,
+            });
+            let mut l = vec![0.0f32; 4800];
+            let mut r = vec![0.0f32; 4800];
+            eng.process_block(&mut l, &mut r);
+            eng.handle_event(GuitarEvent::ControllerDamper(1.0));
+            let mut tail_l = vec![0.0f32; 19_200];
+            let mut tail_r = vec![0.0f32; 19_200];
+            eng.process_block(&mut tail_l, &mut tail_r);
+            (tail_l[9600..16_000].iter().map(|x| x * x).sum::<f32>() / 6400.0).sqrt()
+        };
+        let dry_rms = room_tail_rms(0.0, 0.45);
+        let wet_rms = room_tail_rms(0.9, 0.85);
+        assert!(wet_rms > dry_rms * 8.0 + 1e-4, "room_mix had insufficient effect: dry={} wet={}", dry_rms, wet_rms);
+
+        // 2. Nylon classical guitar is warmer (lower HF/total ratio) than bright pick steel guitar
+        let hf_ratio = |prof: &'static GuitarProfile, finger: f32| -> f32 {
+            let mut eng = GuitarEngine::new(prof);
+            eng.prepare(48_000.0, 128);
+            eng.reset(31);
+            eng.set_plain_parameter(GuitarParamId::FingerMix, finger);
+            eng.handle_event(GuitarEvent::NoteOn {
+                event_id: 1,
+                pitch_semitones: 64.0,
+                velocity: 0.82,
+                articulation: Articulation::Normal,
+                string: Some(1),
+                fret: Some(0),
+                pick_direction: PickDirection::Down,
+                harmonic_node: 0,
+            });
+            let mut l = vec![0.0f32; 8192];
+            let mut r = vec![0.0f32; 8192];
+            eng.process_block(&mut l, &mut r);
+            let diff_e: f32 = l.windows(2).map(|w| (w[1] - w[0]).powi(2)).sum();
+            let tot_e: f32 = l.iter().map(|x| x * x).sum::<f32>().max(1e-12);
+            diff_e / tot_e
+        };
+        let nylon_hf = hf_ratio(&PROFILE_NYLON_CLASSICAL, 0.92);
+        let bright_hf = hf_ratio(&PROFILE_STEEL_BRIGHT_PICK, 0.0);
+        assert!(
+            nylon_hf < bright_hf * 0.75,
+            "expected nylon classical to be warmer than bright steel: nylon={} bright={}",
+            nylon_hf,
+            bright_hf
+        );
+    }
+
+    #[test]
+    fn test_package_d_multi_sample_rate_and_poly_fallback() {
+        // 1. Pitch accuracy & stability across 44.1 kHz, 48 kHz, and 96 kHz
+        for &sr in &[44_100.0f32, 48_000.0f32, 96_000.0f32] {
+            let mut eng = Box::new(GuitarEngine::new(&PROFILE_STEEL_DREADNOUGHT));
+            eng.prepare(sr, 128);
+            eng.set_plain_parameter(GuitarParamId::TuningDrift, 0.0);
+            eng.set_plain_parameter(GuitarParamId::PitchGlide, 0.0);
+            eng.set_plain_parameter(GuitarParamId::BodySize, 0.42); // exercises windowed-sinc IR resampling
+            eng.handle_event(GuitarEvent::NoteOn {
+                event_id: 1,
+                pitch_semitones: 57.0, // A3 = 220 Hz
+                velocity: 0.82,
+                articulation: Articulation::Normal,
+                string: Some(3),
+                fret: Some(2),
+                pick_direction: PickDirection::Down,
+                harmonic_node: 0,
+            });
+            let n = (sr * 0.35) as usize;
+            let mut l = vec![0.0f32; n];
+            let mut r = vec![0.0f32; n];
+            eng.process_block(&mut l, &mut r);
+            let mut peak = 0.0f32;
+            for (&a, &b) in l.iter().zip(r.iter()) {
+                assert!(a.is_finite() && b.is_finite(), "non-finite sample at SR={}", sr);
+                peak = peak.max(a.abs()).max(b.abs());
+            }
+            assert!(peak > 0.02 && peak < 0.95, "unexpected peak={} at SR={}", peak, sr);
+        }
+
+        // 2. poly_fallback allocates an idle string instead of stealing when low notes overlap on string 6
+        let mut eng = Box::new(GuitarEngine::new(&PROFILE_STEEL_DREADNOUGHT));
+        eng.prepare(48_000.0, 128);
+        eng.set_plain_parameter(GuitarParamId::StringMode, 1.0); // poly_fallback
+        // Two notes in E2..G2 range (strict_6string only allows string 6, so second would steal string 6!)
+        eng.handle_event(GuitarEvent::NoteOn {
+            event_id: 1,
+            pitch_semitones: 40.0, // E2
+            velocity: 0.8,
+            articulation: Articulation::LetRing,
+            string: None,
+            fret: None,
+            pick_direction: PickDirection::Down,
+            harmonic_node: 0,
+        });
+        eng.handle_event(GuitarEvent::NoteOn {
+            event_id: 2,
+            pitch_semitones: 43.0, // G2
+            velocity: 0.8,
+            articulation: Articulation::LetRing,
+            string: None,
+            fret: None,
+            pick_direction: PickDirection::Down,
+            harmonic_node: 0,
+        });
+        assert_eq!(
+            eng.active_string_mask().count_ones(),
+            2,
+            "poly_fallback should allocate 2 distinct strings without voice stealing, mask={:06b}",
+            eng.active_string_mask()
+        );
     }
 }

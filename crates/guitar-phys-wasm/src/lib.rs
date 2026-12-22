@@ -8,6 +8,7 @@ use core::ptr;
 use core::slice;
 
 use guitar_phys_core::generated_profiles::{profile_by_id, PROFILE_STEEL_DREADNOUGHT};
+use guitar_phys_core::math::{exp_f32, ln_f32};
 use guitar_phys_core::string_wg::{Articulation, PickDirection};
 use guitar_phys_core::{GuitarEngine, GuitarEvent, GuitarParamId};
 use soraoto_plugin_abi::abi::{
@@ -127,8 +128,11 @@ fn norm_to_plain(slot: usize, norm: f64) -> f32 {
             lo + idx as f32
         }
         _ => {
-            let _scale = PARAM_SCALE[slot];
-            lo + (n as f32) * (hi - lo)
+            if PARAM_SCALE[slot] == 1 && lo > 0.0 && hi > lo {
+                lo * exp_f32((n as f32) * ln_f32(hi / lo))
+            } else {
+                lo + (n as f32) * (hi - lo)
+            }
         }
     }
 }
@@ -666,8 +670,12 @@ pub extern "C" fn soraoto_plugin_process(process_block_ptr: i32) -> i32 {
         ramps[slot].next_idx = find_next_param(params, 0, PARAM_IDS[slot]);
     }
 
-    for i in 0..frames {
+    let mut i = 0usize;
+    while i < frames {
         let sample = i as u32;
+        let mut has_active_ramp = false;
+        let mut next_param_sample = frames as u32;
+
         for slot in 0..PLUGIN_PARAM_COUNT {
             let r = &mut ramps[slot];
             while r.next_idx != NO_POINT {
@@ -685,9 +693,12 @@ pub extern "C" fn soraoto_plugin_process(process_block_ptr: i32) -> i32 {
                 r.anchor_norm = n as f32;
                 r.next_idx = find_next_param(params, (r.next_idx as usize) + 1, PARAM_IDS[slot]);
             }
-            if PARAM_INTERP[slot] != 0 && r.next_idx != NO_POINT {
+            if r.next_idx != NO_POINT {
                 let pt = &params[r.next_idx as usize];
-                if pt.sample_offset > sample && pt.sample_offset > r.anchor_sample {
+                if pt.sample_offset < next_param_sample {
+                    next_param_sample = pt.sample_offset;
+                }
+                if PARAM_INTERP[slot] != 0 && pt.sample_offset > sample && pt.sample_offset > r.anchor_sample {
                     let target = if pt.normalized_value.is_finite() {
                         pt.normalized_value.clamp(0.0, 1.0)
                     } else {
@@ -697,13 +708,28 @@ pub extern "C" fn soraoto_plugin_process(process_block_ptr: i32) -> i32 {
                         / (pt.sample_offset - r.anchor_sample) as f64;
                     let interp = (r.anchor_norm as f64) + (target - (r.anchor_norm as f64)) * t;
                     apply_param_slot(rt, slot, interp);
+                    has_active_ramp = true;
                 }
             }
         }
 
         dispatch_events_at(rt, events, &mut ei, sample);
+
+        // Process contiguous segment up to the next event or parameter change (100% sample-accurate & bit-identical!)
+        let seg_end = if has_active_ramp {
+            i + 1
+        } else {
+            let next_ev_sample = if ei < events.len() {
+                events[ei].sample_offset.min(frames as u32)
+            } else {
+                frames as u32
+            };
+            (next_ev_sample.min(next_param_sample) as usize).max(i + 1).min(frames)
+        };
+
         rt.ensure_engine()
-            .process_block(&mut out_l[i..=i], &mut out_r[i..=i]);
+            .process_block(&mut out_l[i..seg_end], &mut out_r[i..seg_end]);
+        i = seg_end;
     }
 
     out_bus.silence_mask = if rt.ensure_engine().is_silent() { 0b11 } else { 0 };

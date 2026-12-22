@@ -9,10 +9,10 @@ const PART_LEN: usize = 128;
 const FFT_LEN: usize = 256;
 const FREQ_BINS: usize = FFT_LEN / 2 + 1; // 129 Hermitian bins
 const TAIL_PARTS: usize = (BODY_IR_LEN / PART_LEN) - 1; // 31 tail partitions for 4096-tap (85.3ms) IR
-const FDN_BUF_LEN: usize = 2560; // holds up to 53ms @ 48 kHz per Hadamard FDN studio room line
-const DIFF1_LEN: usize = 256; // ~3.1 ms input diffuser allpass stage 1
-const DIFF2_LEN: usize = 512; // ~5.4 ms input diffuser allpass stage 2
-const DIFF3_LEN: usize = 512; // ~7.9 ms input diffuser allpass stage 3
+const FDN_BUF_LEN: usize = 3584; // holds up to 74 ms @ 48 kHz (37 ms @ 96 kHz) per Hadamard FDN room line
+const DIFF1_LEN: usize = 384; // ~3.1 ms input diffuser allpass stage 1
+const DIFF2_LEN: usize = 640; // ~5.4 ms input diffuser allpass stage 2
+const DIFF3_LEN: usize = 896; // ~7.9 ms input diffuser allpass stage 3
 
 /// Zero-latency, block-size-invariant 2048-sample (42.7 ms @ 48 kHz) stereo acoustic guitar Body IR
 /// convolver with real-time parametric body tone controls (`air_resonance`, `body_size`,
@@ -28,6 +28,7 @@ pub struct BodyConvolver {
     sample_rate: f32,
     loaded_profile_id: u32,
     loaded_sr: f32,
+    loaded_body_size: f32,
 
     // Precomputed 256-point FFT half-length twiddle factors
     tw_cos: [f32; PART_LEN],
@@ -85,14 +86,24 @@ pub struct BodyConvolver {
     shelf_lp_l: f32,
     shelf_lp_r: f32,
 
-    // Cached gains & blend parameters
+    // Cached & per-sample smoothed gains/blend parameters (zipper-free real-time automation)
     body_drive_gain: f32,
     direct_feed_gain: f32,
+    body_mix_target: f32,
     body_mix: f32,
+    stereo_width_target: f32,
     stereo_width: f32,
+    mic_blend_target: f32,
     mic_blend: f32,
+    room_mix_target: f32,
+    room_mix: f32,
+    room_size: f32,
+    shelf_gain_target: f32,
+    param_slew: f32,
+    params_initialized: bool,
 
-    // Output DC blockers (L/R)
+    // Output DC blockers (L/R) — sample-rate-calibrated ~18 Hz
+    dc_r: f32,
     dc_x1_l: f32,
     dc_y1_l: f32,
     dc_x1_r: f32,
@@ -127,7 +138,8 @@ pub struct BodyConvolver {
     fdn_hp_r: f32,
     fdn_hp_a: f32,
 
-    // Running acoustic energy estimate for auto-sleep / metrics
+    // Running acoustic energy estimate for auto-sleep / metrics (sample-rate calibrated)
+    energy_a: f32,
     out_energy: f32,
 }
 
@@ -137,6 +149,7 @@ impl BodyConvolver {
             sample_rate: 48_000.0,
             loaded_profile_id: 0,
             loaded_sr: 0.0,
+            loaded_body_size: -1.0,
             tw_cos: [0.0; PART_LEN],
             tw_sin: [0.0; PART_LEN],
             twiddles_ready: false,
@@ -177,9 +190,19 @@ impl BodyConvolver {
             shelf_lp_r: 0.0,
             body_drive_gain: 0.90,
             direct_feed_gain: 0.22,
+            body_mix_target: 0.84,
             body_mix: 0.84,
+            stereo_width_target: 0.62,
             stereo_width: 0.62,
+            mic_blend_target: 0.54,
             mic_blend: 0.54,
+            room_mix_target: 0.35,
+            room_mix: 0.35,
+            room_size: 0.45,
+            shelf_gain_target: 0.0,
+            param_slew: 0.008,
+            params_initialized: false,
+            dc_r: 0.9975,
             dc_x1_l: 0.0,
             dc_y1_l: 0.0,
             dc_x1_r: 0.0,
@@ -210,6 +233,7 @@ impl BodyConvolver {
             fdn_hp_l: 0.0,
             fdn_hp_r: 0.0,
             fdn_hp_a: 0.98,
+            energy_a: 0.992,
             out_energy: 0.0,
         }
     }
@@ -329,34 +353,85 @@ impl BodyConvolver {
         }
     }
 
-    /// Load & partition a 48 kHz `BodyIrData` (resampling cleanly if host sample rate != 48 kHz).
+    /// Load & partition a 48 kHz `BodyIrData` with band-limited Hann-windowed sinc resampling
+    /// (supports arbitrary sample rates AND `body_size` physical mode-frequency scaling!).
     pub fn load_ir(&mut self, profile_id: u32, ir: &BodyIrData, sample_rate: f32) {
+        self.load_ir_sized(profile_id, ir, sample_rate, 0.56);
+    }
+
+    pub fn load_ir_sized(
+        &mut self,
+        profile_id: u32,
+        ir: &BodyIrData,
+        sample_rate: f32,
+        body_size: f32,
+    ) {
         let sr = clamp(sample_rate, 8_000.0, 192_000.0);
-        if self.loaded_profile_id == profile_id && (self.loaded_sr - sr).abs() < 1.0 && self.twiddles_ready {
+        let bs = clamp(body_size, 0.0, 1.0);
+        if self.loaded_profile_id == profile_id
+            && (self.loaded_sr - sr).abs() < 1.0
+            && (self.loaded_body_size - bs).abs() < 0.002
+            && self.twiddles_ready
+        {
             return;
         }
         self.ensure_twiddles();
         self.loaded_profile_id = profile_id;
         self.loaded_sr = sr;
+        self.loaded_body_size = bs;
 
-        let ratio = 48_000.0 / sr;
-        let gain_corr = ratio.min(1.5); // preserve passband energy when resampled
+        // Body size warps the entire ~375-mode body IR time scale around 0.56 neutral:
+        // smaller parlor body (0.0) -> +9% higher modes; larger jumbo body (1.0) -> -7% deeper modes.
+        let size_warp = 1.0 + (0.56 - bs) * 0.16;
+        let ratio = (48_000.0 / sr) * size_warp;
+        let gain_corr = clamp(ratio, 0.5, 1.5); // preserve passband energy across SR & size warp
         let scale = ir.scale * gain_corr;
+        let exact_unity = (ratio - 1.0).abs() < 1e-4;
+        // Band-limited sinc cutoff when downsampling (ratio > 1.0) prevents HF aliasing at 44.1 kHz
+        let fc = if ratio > 1.0 { 0.96 / ratio } else { 1.0 };
 
         let sample_at = |src: &[i16; BODY_IR_LEN], n: usize| -> f32 {
+            if exact_unity {
+                return if n < BODY_IR_LEN {
+                    (src[n] as f32) * scale
+                } else {
+                    0.0
+                };
+            }
             let pos = (n as f32) * ratio;
-            let idx = pos as usize;
-            if idx >= BODY_IR_LEN {
+            let center = pos as i32;
+            if center < -4 || center >= (BODY_IR_LEN as i32) + 4 {
                 return 0.0;
             }
-            let frac = pos - (idx as f32);
-            let s0 = src[idx] as f32;
-            let s1 = if idx + 1 < BODY_IR_LEN {
-                src[idx + 1] as f32
+            // 8-tap Hann-windowed sinc interpolation (radius R = 4 -> clean stopband, zero aliasing)
+            const RADIUS: i32 = 4;
+            let mut acc = 0.0f32;
+            let mut w_sum = 0.0f32;
+            for k in (center - RADIUS + 1)..=(center + RADIUS) {
+                if k < 0 || k >= BODY_IR_LEN as i32 {
+                    continue;
+                }
+                let d = pos - (k as f32);
+                let ad = if d < 0.0 { -d } else { d };
+                if ad >= RADIUS as f32 {
+                    continue;
+                }
+                let win = 0.5 * (1.0 + cos_f32(core::f32::consts::PI * d / (RADIUS as f32)));
+                let sinc = if ad < 1e-5 {
+                    fc
+                } else {
+                    let arg = core::f32::consts::PI * fc * d;
+                    sin_f32(arg) / (core::f32::consts::PI * d)
+                };
+                let w = sinc * win;
+                acc += (src[k as usize] as f32) * w;
+                w_sum += w;
+            }
+            if w_sum.abs() > 1e-6 {
+                (acc / w_sum) * scale
             } else {
                 0.0
-            };
-            (s0 + (s1 - s0) * frac) * scale
+            }
         };
 
         // Partition 0 (time-reversed for contiguous dot product)
@@ -402,37 +477,35 @@ impl BodyConvolver {
         }
     }
 
-    pub fn configure(
+    /// Lightweight update for fast sample-accurate automated parameters (zero FFT/biquad/FDN rebuild!).
+    pub fn set_fast_params(
         &mut self,
-        sample_rate: f32,
-        profile_id: u32,
-        ir: &BodyIrData,
-        bridge: &BridgeProfile,
-        body_size: f32,
         body_mix: f32,
-        air_resonance: f32,
         body_brightness: f32,
         stereo_width: f32,
         mic_blend: f32,
+        room_mix: f32,
     ) {
-        self.sample_rate = clamp(sample_rate, 8_000.0, 192_000.0);
-        self.load_ir(profile_id, ir, self.sample_rate);
+        self.body_mix_target = clamp(body_mix, 0.0, 1.0);
+        self.stereo_width_target = clamp(stereo_width, 0.0, 1.0);
+        self.mic_blend_target = clamp(mic_blend, 0.0, 1.0);
+        self.room_mix_target = clamp(room_mix, 0.0, 1.0);
+        self.shelf_gain_target = (clamp(body_brightness, 0.0, 1.0) - 0.60) * 0.72;
+        if !self.params_initialized {
+            self.body_mix = self.body_mix_target;
+            self.stereo_width = self.stereo_width_target;
+            self.mic_blend = self.mic_blend_target;
+            self.room_mix = self.room_mix_target;
+            self.shelf_gain = self.shelf_gain_target;
+            self.params_initialized = true;
+        }
+    }
 
-        self.body_drive_gain = bridge.body_drive_gain;
-        self.direct_feed_gain = bridge.direct_feed_gain * 0.55; // Subtle tactile saddle attack only; IR carries main wood body
-        self.body_mix = clamp(body_mix, 0.0, 1.0);
-        self.stereo_width = clamp(stereo_width, 0.0, 1.0);
-        self.mic_blend = clamp(mic_blend, 0.0, 1.0);
-
-        // Warm wooden palm/body thump shaper (~390 Hz)
-        self.tap_lpf_a = one_pole_coeff(390.0, self.sample_rate);
-
-        // Parametric Helmholtz A0 air-cavity trim biquad (Audio EQ Cookbook peaking EQ)
-        // Shifts frequency with body_size (0.0 -> 114 Hz small body, 1.0 -> 88 Hz jumbo)
-        // and trims +/- 4.2 dB with air_resonance around 0.54 neutral.
+    /// Update only the Helmholtz A0 air-resonance trim biquad without touching IR or FDN delays.
+    pub fn update_air_filter(&mut self, body_size: f32, air_resonance: f32) {
         let air_freq = clamp(100.0 * (1.0 + (0.55 - clamp(body_size, 0.0, 1.0)) * 0.28), 65.0, 160.0);
         let air_db = (clamp(air_resonance, 0.0, 1.0) - 0.52) * 8.4;
-        let a_lin = exp_f32(air_db * (0.057564627)); // 10^(dB/40) = exp(dB * ln(10)/40)
+        let a_lin = exp_f32(air_db * 0.057564627); // 10^(dB/40)
         let w0 = TWO_PI * air_freq / self.sample_rate;
         let cos_w0 = cos_f32(w0);
         let alpha = sin_f32(w0) / (2.0 * 3.2);
@@ -448,32 +521,77 @@ impl BodyConvolver {
         self.air_b2 = b2 * inv_a0;
         self.air_a1 = a1 * inv_a0;
         self.air_a2 = a2 * inv_a0;
+    }
 
-        // Smooth high-shelf tilt around 2.1 kHz driven by body_brightness (0.62 neutral)
+    pub fn configure(
+        &mut self,
+        sample_rate: f32,
+        profile_id: u32,
+        ir: &BodyIrData,
+        bridge: &BridgeProfile,
+        body_size: f32,
+        body_mix: f32,
+        air_resonance: f32,
+        body_brightness: f32,
+        stereo_width: f32,
+        mic_blend: f32,
+        room_mix: f32,
+        room_size: f32,
+    ) {
+        self.sample_rate = clamp(sample_rate, 8_000.0, 192_000.0);
+        self.load_ir_sized(profile_id, ir, self.sample_rate, body_size);
+
+        self.body_drive_gain = bridge.body_drive_gain;
+        self.direct_feed_gain = bridge.direct_feed_gain * 0.55; // Subtle tactile saddle attack only; IR carries main wood body
+        self.room_size = clamp(room_size, 0.0, 1.0);
+        self.param_slew = 1.0 - one_pole_coeff(45.0, self.sample_rate); // ~3.5 ms zipper-free smoothing
+        self.dc_r = clamp(exp_f32(-TWO_PI * 18.0 / self.sample_rate), 0.985, 0.9996);
+        self.energy_a = one_pole_coeff(61.0, self.sample_rate);
+
+        self.set_fast_params(body_mix, body_brightness, stereo_width, mic_blend, room_mix);
+        // Snap immediately on full configure (profile/prepare) so initial note has exact tone
+        self.body_mix = self.body_mix_target;
+        self.stereo_width = self.stereo_width_target;
+        self.mic_blend = self.mic_blend_target;
+        self.room_mix = self.room_mix_target;
+        self.shelf_gain = self.shelf_gain_target;
+        self.params_initialized = true;
+
+        // Warm wooden palm/body thump shaper (~390 Hz)
+        self.tap_lpf_a = one_pole_coeff(390.0, self.sample_rate);
+
+        // Parametric Helmholtz A0 air-cavity trim biquad
+        self.update_air_filter(body_size, air_resonance);
+
+        // Smooth high-shelf tilt around 2.1 kHz driven by body_brightness (0.60 neutral)
         self.shelf_a = one_pole_coeff(2100.0, self.sample_rate);
-        self.shelf_gain = (clamp(body_brightness, 0.0, 1.0) - 0.60) * 0.72;
 
         // 3-stage input diffuser + modulated 4-channel Hadamard FDN warm wooden studio room
-        // (slow quadrature LFO modulation eliminates static metallic comb spikes; RT60 = 0.36s, silky 1.3 kHz damping)
-        self.diff1_len = ((0.00311 * self.sample_rate) as usize).clamp(16, DIFF1_LEN - 2);
-        self.diff2_len = ((0.00537 * self.sample_rate) as usize).clamp(24, DIFF2_LEN - 2);
-        self.diff3_len = ((0.00789 * self.sample_rate) as usize).clamp(32, DIFF3_LEN - 2);
+        // Scaled smoothly by `room_size` (0.0 = tight booth 0.20s, 0.45 = warm studio 0.36s, 1.0 = concert hall 0.95s)
+        let rsz = self.room_size;
+        let delay_scale = 0.70 + 0.62 * rsz;
+        let rt60_sec = 0.19 + 0.24 * rsz + 0.52 * rsz * rsz;
+        let fdn_damp_hz = 1150.0 + 1150.0 * rsz;
+
+        self.diff1_len = ((0.00311 * delay_scale * self.sample_rate) as usize).clamp(16, DIFF1_LEN - 2);
+        self.diff2_len = ((0.00537 * delay_scale * self.sample_rate) as usize).clamp(24, DIFF2_LEN - 2);
+        self.diff3_len = ((0.00789 * delay_scale * self.sample_rate) as usize).clamp(32, DIFF3_LEN - 2);
         if self.diff1_idx >= self.diff1_len { self.diff1_idx = 0; }
         if self.diff2_idx >= self.diff2_len { self.diff2_idx = 0; }
         if self.diff3_idx >= self.diff3_len { self.diff3_idx = 0; }
         let base_delays: [f32; 4] = [0.01848, 0.02548, 0.03348, 0.04335];
         let mod_rates_hz: [f32; 4] = [0.23, 0.31, 0.37, 0.43];
         for k in 0..4 {
-            let d = ((base_delays[k] * self.sample_rate) as usize).clamp(64, FDN_BUF_LEN - 12);
+            let d = ((base_delays[k] * delay_scale * self.sample_rate) as usize).clamp(64, FDN_BUF_LEN - 16);
             self.fdn_len[k] = d;
             if self.fdn_idx[k] >= d {
                 self.fdn_idx[k] = 0;
             }
-            self.fdn_gain[k] = clamp(exp_f32(-6.907755 * (d as f32) / (0.36 * self.sample_rate)), 0.15, 0.82);
+            self.fdn_gain[k] = clamp(exp_f32(-6.907755 * (d as f32) / (rt60_sec * self.sample_rate)), 0.15, 0.90);
             self.fdn_mod_inc[k] = TWO_PI * mod_rates_hz[k] / self.sample_rate;
         }
-        self.fdn_lp_a = one_pole_coeff(1300.0, self.sample_rate);
-        self.fdn_in_lp_a = one_pole_coeff(1550.0, self.sample_rate);
+        self.fdn_lp_a = one_pole_coeff(fdn_damp_hz, self.sample_rate);
+        self.fdn_in_lp_a = one_pole_coeff(fdn_damp_hz + 350.0, self.sample_rate);
         self.fdn_hp_a = one_pole_coeff(130.0, self.sample_rate);
     }
 
@@ -634,7 +752,28 @@ impl BodyConvolver {
 
     #[inline]
     pub fn process_sample(&mut self, bridge_force: f32, body_tap: f32) -> (f32, f32) {
+        self.process_sample_stereo(bridge_force, 0.0, body_tap)
+    }
+
+    /// Process one sample with per-string spatial bridge tilt (`bridge_tilt` > 0 biases treble/12F-mic R,
+    /// `< 0` biases bass/soundhole-mic L) for natural 6-string acoustic stereo separation.
+    #[inline]
+    pub fn process_sample_stereo(
+        &mut self,
+        bridge_force: f32,
+        bridge_tilt: f32,
+        body_tap: f32,
+    ) -> (f32, f32) {
         let bf = sanitize(bridge_force);
+        let tilt = sanitize(bridge_tilt);
+        // Zipper-free per-sample parameter smoothing (~3.5 ms)
+        let ps = self.param_slew;
+        self.body_mix += (self.body_mix_target - self.body_mix) * ps;
+        self.stereo_width += (self.stereo_width_target - self.stereo_width) * ps;
+        self.mic_blend += (self.mic_blend_target - self.mic_blend) * ps;
+        self.room_mix += (self.room_mix_target - self.room_mix) * ps;
+        self.shelf_gain += (self.shelf_gain_target - self.shelf_gain) * ps;
+
         self.tap_lpf_state =
             (1.0 - self.tap_lpf_a) * sanitize(body_tap) + self.tap_lpf_a * self.tap_lpf_state;
         let drive = bf * self.body_drive_gain + self.tap_lpf_state * 1.65;
@@ -649,17 +788,19 @@ impl BodyConvolver {
         let mic_l = ir_l * hole_w;
         let mic_r = ir_r * neck_w;
 
-        // Stereo width via M/S processing
+        // Stereo width via M/S processing + subtle per-string saddle-to-mic stereo separation
         let mid = 0.5 * (mic_l + mic_r);
         let side = 0.5 * (mic_l - mic_r) * (0.20 + 1.25 * self.stereo_width);
-        let body_l = mid + side;
-        let body_r = mid - side;
+        let str_pan_body = tilt * 0.085 * self.stereo_width;
+        let body_l = mid + side - str_pan_body;
+        let body_r = mid - side + str_pan_body;
 
-        // Blend subtle tactile direct saddle feed with full acoustic body IR
-        let direct = bf * self.direct_feed_gain;
+        // Blend subtle tactile direct saddle feed with full acoustic body IR (per-string micro-pan on saddle cues)
+        let direct_l = (bf - tilt * 0.14 * self.stereo_width) * self.direct_feed_gain;
+        let direct_r = (bf + tilt * 0.14 * self.stereo_width) * self.direct_feed_gain;
         let mix = self.body_mix;
-        let mut out_l = direct * (1.0 - mix * 0.65) + body_l * mix;
-        let mut out_r = direct * (1.0 - mix * 0.65) + body_r * mix;
+        let mut out_l = direct_l * (1.0 - mix * 0.65) + body_l * mix;
+        let mut out_r = direct_r * (1.0 - mix * 0.65) + body_r * mix;
 
         // Parametric Helmholtz A0 peaking trim (L/R)
         let al = self.air_b0 * out_l + self.air_b1 * self.air_x1_l + self.air_b2 * self.air_x2_l
@@ -771,12 +912,13 @@ impl BodyConvolver {
         }
         let room_l = 0.5 * (y[0] - y[1] + y[2] - y[3]);
         let room_r = 0.5 * (y[0] + y[1] - y[2] - y[3]);
-        let room_wet = 0.085 * self.body_mix * (0.45 + 0.55 * self.stereo_width);
+        // Independent studio room ambience wet gain (room_mix = 0.0 -> 100% dry; 0.35 -> natural studio ~0.084)
+        let room_wet = 0.24 * self.room_mix * (0.45 + 0.55 * self.stereo_width);
         out_l += room_l * room_wet;
         out_r += room_r * room_wet;
 
-        // First-order DC blocker (~18 Hz @ 48 kHz)
-        let dc_r = 0.9975;
+        // First-order DC blocker (sample-rate-calibrated ~18 Hz)
+        let dc_r = self.dc_r;
         let yl = out_l - self.dc_x1_l + dc_r * self.dc_y1_l;
         self.dc_x1_l = out_l;
         self.dc_y1_l = sanitize(yl);
@@ -785,8 +927,9 @@ impl BodyConvolver {
         self.dc_x1_r = out_r;
         self.dc_y1_r = sanitize(yr);
 
+        let ea = self.energy_a;
         self.out_energy =
-            self.out_energy * 0.992 + 0.008 * (self.dc_y1_l * self.dc_y1_l + self.dc_y1_r * self.dc_y1_r);
+            self.out_energy * ea + (1.0 - ea) * (self.dc_y1_l * self.dc_y1_l + self.dc_y1_r * self.dc_y1_r);
 
         (self.dc_y1_l, self.dc_y1_r)
     }
@@ -882,6 +1025,8 @@ mod tests {
             0.55,
             0.60,
             0.50,
+            0.35,
+            0.45,
         );
         // Feed a 1-sample impulse and verify tail beyond 90 ms decays smoothly with ZERO HF buzz
         let mut tail_d2_sq = 0.0f32;

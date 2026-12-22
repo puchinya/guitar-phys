@@ -14,7 +14,7 @@ plugin interface GuitarPhys {
     input notes: "soraoto-note-v1"
   }
 
-  enum GuitarModel { steel_dreadnought steel_fingerstyle steel_bright_pick }
+  enum GuitarModel { steel_dreadnought steel_fingerstyle steel_bright_pick nylon_classical }
   enum StringMode { strict_6string poly_fallback }
   enum TuningPreset { standard drop_d dadgad open_g open_d }
 
@@ -62,4 +62,8 @@ plugin interface GuitarPhys {
   parameter strum_up_strings: Int { id: 31 default: 4 range: 2..6 automation: none modulation: none }
   parameter strum_humanize: Norm { id: 32 default: 0.35 range: 0.0..1.0 automation: sample_accurate modulation: control }
   parameter chord_change_gap: Norm { id: 33 default: 0.40 range: 0.0..1.0 automation: sample_accurate modulation: control }
+
+  // Studio room ambience (4-channel Hadamard FDN)
+  parameter room_mix: Norm { id: 34 default: 0.35 range: 0.0..1.0 automation: sample_accurate modulation: control }
+  parameter room_size: Norm { id: 35 default: 0.45 range: 0.0..1.0 automation: none modulation: none }
 }

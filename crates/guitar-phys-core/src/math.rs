@@ -68,6 +68,27 @@ pub fn exp_f32(x: f32) -> f32 {
     exp2_f32(x * 1.4426950408889634f32)
 }
 
+/// Accurate natural logarithm ln(x) for x > 0 in freestanding `#![no_std]` (error < 1e-5).
+#[inline]
+pub fn ln_f32(x: f32) -> f32 {
+    if !x.is_finite() || x <= 0.0 {
+        return -87.0;
+    }
+    let bits = x.to_bits();
+    let exp = ((bits >> 23) & 0xff) as i32 - 127;
+    // Normalize mantissa m into [sqrt(0.5), sqrt(2)] for rapid minimax convergence
+    let mut m = f32::from_bits((bits & 0x007f_ffff) | (127u32 << 23));
+    let mut e = exp as f32;
+    if m > 1.41421356 {
+        m *= 0.5;
+        e += 1.0;
+    }
+    let y = (m - 1.0) / (m + 1.0);
+    let y2 = y * y;
+    let ln_m = 2.0 * y * (1.0 + y2 * (0.33333334 + y2 * (0.2 + y2 * 0.14285715)));
+    e * LN_2 + ln_m
+}
+
 /// Accurate sin(x) using range reduction + 7th-order minimax polynomial.
 #[inline]
 pub fn sin_f32(x: f32) -> f32 {
@@ -161,5 +182,8 @@ mod tests {
             assert!((cos_f32(rad) - rad.cos()).abs() < 2e-4);
         }
         assert!((exp_f32(-1.0) - (-1.0f32).exp()).abs() < 1e-4);
+        for &v in &[0.1f32, 0.5, 1.0, 2.0, 10.0, 440.0, 20000.0] {
+            assert!((ln_f32(v) - v.ln()).abs() < 2e-4, "ln({}) mismatch", v);
+        }
     }
 }
