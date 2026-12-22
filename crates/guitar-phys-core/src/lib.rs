@@ -723,8 +723,9 @@ impl GuitarEngine {
         let gain_rel = self.gain_rel;
         // RMS threshold = 0.11 (-19 dBFS RMS -> gentle musical optical glue on loud chords only)
         const RMS_THRESH_SQ: f32 = 0.11 * 0.11;
-        const SOFT_KNEE_T: f32 = 0.86;
-        const SOFT_KNEE_CEIL: f32 = 0.935;
+        // Wide smooth C1-continuous safety ceiling (never flat-tops even on ff 6-string accented strums)
+        const SOFT_KNEE_T: f32 = 0.78;
+        const SOFT_KNEE_CEIL: f32 = 0.94;
         const SOFT_KNEE_SPAN: f32 = SOFT_KNEE_CEIL - SOFT_KNEE_T;
 
         #[inline]
@@ -778,8 +779,8 @@ impl GuitarEngine {
             let (bl, br) = self.body.process_sample_stereo(bridge_sum, bridge_tilt, tap_sum);
             self.gain_smooth += (target_gain - self.gain_smooth) * gain_alpha;
 
-            // Clean studio drive (leaves ample headroom so even 6-string ff strums stay 100% linear & sizzle-free)
-            let drive = self.gain_smooth * 0.96;
+            // Clean studio drive (ample linear transient headroom so even ff 6-string strums stay distortion-free)
+            let drive = self.gain_smooth * 0.80;
             let dl = sanitize(bl * drive);
             let dr = sanitize(br * drive);
 
@@ -802,7 +803,7 @@ impl GuitarEngine {
             };
             self.comp_gain_smooth += (target_comp_g - self.comp_gain_smooth) * g_rate;
 
-            let makeup = self.comp_gain_smooth * 1.12;
+            let makeup = self.comp_gain_smooth * 1.04;
             out_l[i] = soft_ceil(sanitize(dl * makeup));
             out_r[i] = soft_ceil(sanitize(dr * makeup));
         }
@@ -1615,5 +1616,197 @@ mod tests {
             "poly_fallback should allocate 2 distinct strings without voice stealing, mask={:06b}",
             eng.active_string_mask()
         );
+    }
+
+    #[test]
+    fn test_comprehensive_noise_audit_all_models_and_techniques() {
+        // Automated noise & artifact gate covering:
+        // 1) Repeated 6-string accented strums + same-fret re-strums + Brush (catches limiter flat-top
+        //    clipping, repluck waveguide notches, and unfiltered brush noise spikes)
+        // 2) All 4 factory guitar models (including nylon_classical) with fret_buzz, fret-stepped slides,
+        //    harmonics, and FDN room ambience -> checks DC, clipping, ceiling saturation, sustain d3/d2 buzz.
+        let profiles = [
+            &PROFILE_STEEL_DREADNOUGHT,
+            &PROFILE_STEEL_FINGERSTYLE,
+            &PROFILE_STEEL_BRIGHT_PICK,
+            &PROFILE_NYLON_CLASSICAL,
+        ];
+        let open = [64.0f32, 59.0, 55.0, 50.0, 45.0, 40.0];
+        let g_chord = [(6u8, 3i32), (5, 2), (4, 0), (3, 0), (2, 0), (1, 3)];
+
+        for (p_idx, &prof) in profiles.iter().enumerate() {
+            let mut eng = Box::new(GuitarEngine::new(prof));
+            eng.prepare(48_000.0, 128);
+            eng.reset(2026 + p_idx as u64);
+            eng.set_plain_parameter(GuitarParamId::FretBuzz, 0.35);
+            eng.set_plain_parameter(GuitarParamId::SqueakLevel, 0.25);
+            eng.set_plain_parameter(GuitarParamId::RoomMix, 0.45);
+
+            // Render 1.8 s sequence: Accent G strum -> same-fret re-strum (0.28s) -> Brush (0.56s) ->
+            // Slide on string 4 (0.82s -> 0.96s) -> Harmonic 12F (1.20s) -> Damper (1.45s)
+            let total = 86_400usize;
+            let mut l = vec![0.0f32; total];
+            let mut r = vec![0.0f32; total];
+            let mut pos = 0usize;
+            let mut next_id = 1u64;
+
+            let mut advance = |eng: &mut GuitarEngine, target: usize, l: &mut [f32], r: &mut [f32]| {
+                if target > pos {
+                    eng.process_block(&mut l[pos..target], &mut r[pos..target]);
+                    pos = target;
+                }
+            };
+
+            // 1. Hard accented 6-string strum
+            for (k, &(s, f)) in g_chord.iter().enumerate() {
+                advance(&mut eng, k * 220, &mut l, &mut r);
+                eng.handle_event(GuitarEvent::NoteOn {
+                    event_id: next_id,
+                    pitch_semitones: open[(s - 1) as usize] + f as f32,
+                    velocity: 0.95,
+                    articulation: Articulation::Accent,
+                    string: Some(s),
+                    fret: Some(f),
+                    pick_direction: PickDirection::Down,
+                    harmonic_node: 0,
+                });
+                next_id += 1;
+            }
+            // 2. Same-fret re-strum at 0.28s (exercises repluck damping & contact brush)
+            for (k, &(s, f)) in g_chord.iter().enumerate() {
+                advance(&mut eng, 13_440 + k * 200, &mut l, &mut r);
+                eng.handle_event(GuitarEvent::NoteOn {
+                    event_id: next_id,
+                    pitch_semitones: open[(s - 1) as usize] + f as f32,
+                    velocity: 0.88,
+                    articulation: Articulation::Normal,
+                    string: Some(s),
+                    fret: Some(f),
+                    pick_direction: PickDirection::Down,
+                    harmonic_node: 0,
+                });
+                next_id += 1;
+            }
+            // 3. Brush strum at 0.56s
+            for (k, &(s, f)) in g_chord.iter().enumerate() {
+                advance(&mut eng, 26_880 + k * 140, &mut l, &mut r);
+                eng.handle_event(GuitarEvent::NoteOn {
+                    event_id: next_id,
+                    pitch_semitones: open[(s - 1) as usize] + f as f32,
+                    velocity: 0.80,
+                    articulation: Articulation::Brush,
+                    string: Some(s),
+                    fret: Some(f),
+                    pick_direction: PickDirection::Down,
+                    harmonic_node: 0,
+                });
+                next_id += 1;
+            }
+            // 4. Fret-stepped Slide on wound string 4 (fret 2 -> 7)
+            advance(&mut eng, 39_360, &mut l, &mut r);
+            eng.handle_event(GuitarEvent::NoteOn {
+                event_id: next_id,
+                pitch_semitones: 52.0,
+                velocity: 0.85,
+                articulation: Articulation::Normal,
+                string: Some(4),
+                fret: Some(2),
+                pick_direction: PickDirection::Down,
+                harmonic_node: 0,
+            });
+            next_id += 1;
+            advance(&mut eng, 46_080, &mut l, &mut r);
+            eng.handle_event(GuitarEvent::NoteOn {
+                event_id: next_id,
+                pitch_semitones: 57.0,
+                velocity: 0.82,
+                articulation: Articulation::Slide,
+                string: Some(4),
+                fret: Some(7),
+                pick_direction: PickDirection::Auto,
+                harmonic_node: 0,
+            });
+            next_id += 1;
+            // 5. Natural Harmonic 12F on string 3
+            advance(&mut eng, 57_600, &mut l, &mut r);
+            eng.handle_event(GuitarEvent::NoteOn {
+                event_id: next_id,
+                pitch_semitones: 55.0,
+                velocity: 0.82,
+                articulation: Articulation::Harmonic,
+                string: Some(3),
+                fret: Some(12),
+                pick_direction: PickDirection::Finger,
+                harmonic_node: 12,
+            });
+            // 6. Damper at 1.45s and inspect decay tail
+            advance(&mut eng, 69_600, &mut l, &mut r);
+            eng.handle_event(GuitarEvent::ControllerDamper(1.0));
+            advance(&mut eng, total, &mut l, &mut r);
+
+            let mut peak = 0.0f32;
+            let mut sat_samples = 0usize;
+            let mut sum_dc = 0.0f64;
+            let mut max_d3_all = 0.0f32;
+            for i in 0..total {
+                assert!(l[i].is_finite() && r[i].is_finite(), "profile {} non-finite at {}", prof.id, i);
+                let al = l[i].abs();
+                let ar = r[i].abs();
+                peak = peak.max(al).max(ar);
+                if al >= 0.936 || ar >= 0.936 {
+                    sat_samples += 1;
+                }
+                sum_dc += (l[i] as f64) + (r[i] as f64);
+                if i >= 3 {
+                    let d3l = (l[i] - 3.0 * l[i - 1] + 3.0 * l[i - 2] - l[i - 3]).abs();
+                    let d3r = (r[i] - 3.0 * r[i - 1] + 3.0 * r[i - 2] - r[i - 3]).abs();
+                    max_d3_all = max_d3_all.max(d3l).max(d3r);
+                }
+            }
+            let dc = (sum_dc / (2 * total) as f64).abs();
+            // Steady sustain window after same-fret re-strum (0.36s .. 0.52s) -> check zero buzz & zero clicks
+            let mut sus_d3 = 0.0f32;
+            let mut sus_d2_sq = 0.0f32;
+            let mut sus_sig_sq = 0.0f32;
+            for i in 17_280..24_960 {
+                let d3l = (l[i] - 3.0 * l[i - 1] + 3.0 * l[i - 2] - l[i - 3]).abs();
+                let d3r = (r[i] - 3.0 * r[i - 1] + 3.0 * r[i - 2] - r[i - 3]).abs();
+                sus_d3 = sus_d3.max(d3l).max(d3r);
+                let m0 = 0.5 * (l[i] + r[i]);
+                let m1 = 0.5 * (l[i - 1] + r[i - 1]);
+                let m2 = 0.5 * (l[i - 2] + r[i - 2]);
+                let d2 = m0 - 2.0 * m1 + m2;
+                sus_d2_sq += d2 * d2;
+                sus_sig_sq += m0 * m0;
+            }
+            let sus_hf_ratio = (sus_d2_sq / (sus_sig_sq + 1e-12)).sqrt();
+
+            assert!(peak < 0.945, "profile {} clipped: peak={}", prof.id, peak);
+            assert!(
+                sat_samples <= 6,
+                "profile {} suffered flat-top ceiling saturation: {} samples >= 0.936",
+                prof.id,
+                sat_samples
+            );
+            assert!(dc < 0.001, "profile {} excessive DC offset: {}", prof.id, dc);
+            assert!(
+                max_d3_all < 0.11,
+                "profile {} had sharp click/discontinuity: max_d3={}",
+                prof.id,
+                max_d3_all
+            );
+            assert!(
+                sus_d3 < 0.030,
+                "profile {} had sustain click after re-strum: sus_d3={}",
+                prof.id,
+                sus_d3
+            );
+            assert!(
+                sus_hf_ratio < 0.075,
+                "profile {} had sustain HF buzz: sus_d2/rms={}",
+                prof.id,
+                sus_hf_ratio
+            );
+        }
     }
 }

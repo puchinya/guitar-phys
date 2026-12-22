@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
-"""Lightweight acoustic metrics analyzer for rendered GuitarPhys WAV samples.
-Computes peak/RMS/crest factor, spectral centroid, band energy balance, and stereo width
-without loading large binary audio files into conversation context."""
+"""Acoustic metrics & noise audit analyzer for rendered GuitarPhys WAV samples.
+Computes peak/RMS/crest factor, DC offset, stereo width & L/R correlation,
+ceiling saturation count, 3rd-difference click detector (d3), sustain HF buzz
+(d2/RMS), and tail noise floor. Pass `--check` to fail with exit code 1 on
+detected clipping, saturation, DC drift, or sustain buzz/click regressions."""
 
 import math
 import os
@@ -26,63 +28,163 @@ def read_wav_stereo(path: str):
     return sr, l, r
 
 
-def analyze_file(path: str):
+def analyze_file(path: str, strict: bool = False) -> bool:
     sr, l, r = read_wav_stereo(path)
     n = len(l)
     dur = n / sr
     peak = 0.0
-    sum_sq = 0.0
+    clip_count = 0
+    sat_count = 0
+    sum_l = 0.0
+    sum_r = 0.0
+    sum_sq_l = 0.0
+    sum_sq_r = 0.0
+    sum_lr = 0.0
     sum_m = 0.0
     sum_s = 0.0
-    for a, b in zip(l, r):
+    max_d3 = 0.0
+
+    blk = max(1, int(sr * 0.015))
+    num_blks = n // blk
+    blk_d3 = [0.0] * num_blks
+
+    for i in range(n):
+        a = l[i]
+        b = r[i]
         pa = abs(a)
         pb = abs(b)
         if pa > peak:
             peak = pa
         if pb > peak:
             peak = pb
-        sum_sq += a * a + b * b
+        if pa >= 0.999 or pb >= 0.999:
+            clip_count += 1
+        if pa >= 0.938 or pb >= 0.938:
+            sat_count += 1
+        sum_l += a
+        sum_r += b
+        sum_sq_l += a * a
+        sum_sq_r += b * b
+        sum_lr += a * b
         m = 0.5 * (a + b)
         s = 0.5 * (a - b)
         sum_m += m * m
         sum_s += s * s
+        if i >= 3:
+            d3l = abs(a - 3.0 * l[i - 1] + 3.0 * l[i - 2] - l[i - 3])
+            d3r = abs(b - 3.0 * r[i - 1] + 3.0 * r[i - 2] - r[i - 3])
+            d3 = d3l if d3l > d3r else d3r
+            if d3 > max_d3:
+                max_d3 = d3
+            bi = i // blk
+            if bi < num_blks and d3 > blk_d3[bi]:
+                blk_d3[bi] = d3
 
-    rms = math.sqrt(sum_sq / max(1, 2 * n))
+    # Sustain-window HF buzz proxy (2nd difference RMS / signal RMS on non-attack blocks)
+    blk_rms = []
+    for bi in range(num_blks):
+        s0 = bi * blk
+        s1 = s0 + blk
+        sq = 0.0
+        for i in range(s0, s1):
+            m = 0.5 * (l[i] + r[i])
+            sq += m * m
+        blk_rms.append(math.sqrt(sq / blk))
+
+    sus_d2_ratios = []
+    sus_d3_max = 0.0
+    sus_click_crest = 0.0
+    for bi in range(5, max(5, num_blks - 2)):
+        # Strictly steady sustain: decaying cleanly across 45 ms after any strum/attack onset
+        if (
+            blk_rms[bi] > 0.006
+            and blk_rms[bi] < blk_rms[bi - 1]
+            and blk_rms[bi - 1] < blk_rms[bi - 2]
+            and blk_rms[bi - 2] < blk_rms[bi - 3]
+        ):
+            if blk_d3[bi] > sus_d3_max:
+                sus_d3_max = blk_d3[bi]
+            s0 = bi * blk
+            s1 = s0 + blk
+            d2_sq = 0.0
+            d3_sq = 0.0
+            sig_sq = 0.0
+            for i in range(max(3, s0 + 2), s1):
+                m0 = 0.5 * (l[i] + r[i])
+                m1 = 0.5 * (l[i - 1] + r[i - 1])
+                m2 = 0.5 * (l[i - 2] + r[i - 2])
+                d2 = m0 - 2.0 * m1 + m2
+                d2_sq += d2 * d2
+                sig_sq += m0 * m0
+                d3l = l[i] - 3.0 * l[i - 1] + 3.0 * l[i - 2] - l[i - 3]
+                d3r = r[i] - 3.0 * r[i - 1] + 3.0 * r[i - 2] - r[i - 3]
+                d3_sq += 0.5 * (d3l * d3l + d3r * d3r)
+            sus_d2_ratios.append(math.sqrt(d2_sq / max(sig_sq, 1e-12)))
+            d3_rms = math.sqrt(d3_sq / max(1, s1 - max(3, s0 + 2)))
+            if blk_d3[bi] > 0.020:
+                crest = blk_d3[bi] / max(d3_rms, 1e-9)
+                if crest > sus_click_crest:
+                    sus_click_crest = crest
+
+    med_d2 = sorted(sus_d2_ratios)[len(sus_d2_ratios) // 2] if sus_d2_ratios else 0.0
+
+    # Tail floor (last 0.4s)
+    tail_n = min(n, int(sr * 0.4))
+    tail_sq = sum(l[i] * l[i] + r[i] * r[i] for i in range(n - tail_n, n))
+    tail_db = 20.0 * math.log10(max(math.sqrt(tail_sq / max(1, 2 * tail_n)), 1e-12))
+
+    rms = math.sqrt((sum_sq_l + sum_sq_r) / max(1, 2 * n))
     peak_db = 20.0 * math.log10(max(peak, 1e-12))
     rms_db = 20.0 * math.log10(max(rms, 1e-12))
     crest_db = peak_db - rms_db
     side_ratio = math.sqrt(sum_s / max(sum_m, 1e-12))
+    corr = sum_lr / max(math.sqrt(sum_sq_l * sum_sq_r), 1e-12)
+    dc = max(abs(sum_l / max(1, n)), abs(sum_r / max(1, n)))
 
-    # Section-by-section RMS profile (8 slices across the track)
-    slices = 8
-    slice_len = max(1, n // slices)
-    slice_dbs = []
-    for k in range(slices):
-        s0 = k * slice_len
-        s1 = min(n, s0 + slice_len)
-        sq = 0.0
-        for i in range(s0, s1):
-            sq += l[i] * l[i] + r[i] * r[i]
-        s_rms = math.sqrt(sq / max(1, 2 * (s1 - s0)))
-        slice_dbs.append(20.0 * math.log10(max(s_rms, 1e-12)))
+    issues = []
+    if clip_count > 0:
+        issues.append(f"CLIP({clip_count})")
+    if sat_count > 12:
+        issues.append(f"SAT_CEIL({sat_count})")
+    if dc > 0.001:
+        issues.append(f"DC({dc:.4f})")
+    if max_d3 > 0.14:
+        issues.append(f"ATK_D3({max_d3:.3f})")
+    if sus_d3_max > 0.060 or sus_click_crest > 10.5:
+        issues.append(f"SUS_CLICK(d3={sus_d3_max:.4f},crest={sus_click_crest:.1f})")
+    if med_d2 > 0.10:
+        issues.append(f"SUS_BUZZ({med_d2:.3f})")
+    if corr < 0.20:
+        issues.append(f"PHASE({corr:.2f})")
 
+    status = "OK" if not issues else "WARN: " + ", ".join(issues)
     name = os.path.basename(path)
-    slices_str = " ".join(f"{d:+5.1f}" for d in slice_dbs)
     print(
-        f"{name:<32} dur={dur:5.1f}s peak={peak_db:+6.2f}dB rms={rms_db:+6.2f}dB "
-        f"crest={crest_db:5.2f}dB S/M={side_ratio:.2f} | slices(dB): {slices_str}"
+        f"{name:<32} dur={dur:5.1f}s pk={peak_db:+5.1f}dB rms={rms_db:+5.1f}dB "
+        f"crest={crest_db:4.1f}dB tail={tail_db:+5.1f}dB corr={corr:+.2f} S/M={side_ratio:.2f} | "
+        f"d3={max_d3:.4f} sus_d3={sus_d3_max:.4f} sus_d2={med_d2:.3f} sat={sat_count} | {status}"
     )
+    return (not issues) or (not strict)
 
 
 def main():
-    paths = sys.argv[1:]
+    args = sys.argv[1:]
+    strict = False
+    if "--check" in args:
+        strict = True
+        args = [a for a in args if a != "--check"]
+    paths = args
     if not paths:
         d = "samples_out"
         paths = sorted(
             os.path.join(d, f) for f in os.listdir(d) if f.endswith(".wav")
         )
+    all_ok = True
     for p in paths:
-        analyze_file(p)
+        if not analyze_file(p, strict=strict):
+            all_ok = False
+    if strict and not all_ok:
+        sys.exit(1)
 
 
 if __name__ == "__main__":

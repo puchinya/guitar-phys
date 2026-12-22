@@ -377,7 +377,7 @@ pub const PROFILE_NYLON_CLASSICAL: GuitarProfile = GuitarProfile {
             pol_coupling: 0.0035f32,
             bridge_admittance: 1.0f32,
             wound_factor: 0.85f32,
-            relative_gain: 1.0f32,
+            relative_gain: 0.92f32,
         },
         StringProfile {
             inharmonicity_b: 2.2e-05f32,
@@ -389,7 +389,7 @@ pub const PROFILE_NYLON_CLASSICAL: GuitarProfile = GuitarProfile {
             pol_coupling: 0.0032f32,
             bridge_admittance: 0.96f32,
             wound_factor: 0.95f32,
-            relative_gain: 0.96f32,
+            relative_gain: 0.86f32,
         },
         StringProfile {
             inharmonicity_b: 1.8e-05f32,
@@ -401,7 +401,7 @@ pub const PROFILE_NYLON_CLASSICAL: GuitarProfile = GuitarProfile {
             pol_coupling: 0.003f32,
             bridge_admittance: 0.94f32,
             wound_factor: 1.0f32,
-            relative_gain: 0.94f32,
+            relative_gain: 0.82f32,
         },
     ],
     excitation: ExcitationProfile {
@@ -423,7 +423,7 @@ pub const PROFILE_NYLON_CLASSICAL: GuitarProfile = GuitarProfile {
     bridge: BridgeProfile {
         sympathetic_return: 0.0044f32,
         direct_feed_gain: 0.26f32,
-        body_drive_gain: 0.96f32,
+        body_drive_gain: 0.62f32,
         residual_lpf_hz: 4800.0f32,
         residual_gain: 0.34f32,
     },

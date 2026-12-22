@@ -186,6 +186,7 @@ pub struct PhysicalString {
     exc_noise_samples: u32,
     exc_noise_total: u32,
     exc_noise_hp_prev: f32,
+    exc_noise_lp_state: f32,
     exc_air_lp_state: f32,
     exc_nail_gain: f32,
     exc_nail_samples: u32,
@@ -298,6 +299,7 @@ impl PhysicalString {
             exc_noise_samples: 0,
             exc_noise_total: 1,
             exc_noise_hp_prev: 0.0,
+            exc_noise_lp_state: 0.0,
             exc_air_lp_state: 0.0,
             exc_nail_gain: 0.0,
             exc_nail_samples: 0,
@@ -393,6 +395,7 @@ impl PhysicalString {
         self.exc_noise_samples = 0;
         self.exc_noise_total = 1;
         self.exc_noise_hp_prev = 0.0;
+        self.exc_noise_lp_state = 0.0;
         self.exc_air_lp_state = 0.0;
         self.exc_nail_samples = 0;
         self.exc_nail_total = 1;
@@ -674,14 +677,14 @@ impl PhysicalString {
             self.hf_smooth_y = str_prof.hf_loss_y;
             self.hf_smooth_x = str_prof.hf_loss_x;
         } else {
-            // Same-fret re-strum: smooth pick-on-vibrating-string contact damping over `repluck_damp_ms`
-            // (zero step click + realistic pre-release pick brush for crisp 8/16-beat strumming!)
-            let damp_ms = clamp(exc_prof.repluck_damp_ms * (1.15 - 0.35 * vel), 0.7, 3.2);
-            let damp_n = ((self.sample_rate * damp_ms * 0.001) as u32).clamp(24, 180);
+            // Same-fret re-strum: uniformly attenuate entire active delay loop (zero rectangular hole!)
+            // with smooth xfade_tail crossfade + brief Hann-windowed pick-on-vibrating-string contact brush.
+            self.xfade_tail = sanitize(self.xfade_tail + self.prev_bridge_out * (1.0 - 0.46));
+            self.damp_waveguide_uniform(0.46);
+            let damp_ms = clamp(exc_prof.repluck_damp_ms * (1.05 - 0.35 * vel), 0.6, 2.4);
+            let damp_n = ((self.sample_rate * damp_ms * 0.001) as u32).clamp(20, 140);
             self.repluck_damp_samples = damp_n;
             self.repluck_damp_total = damp_n;
-            self.comb_buf = [0.0; COMB_BUF_LEN];
-            self.comb_flush_samples = 0;
         }
 
         // Accent boost
@@ -1152,14 +1155,6 @@ impl PhysicalString {
             }
         }
 
-        // Smooth pre-pluck contact damping on same-fret re-strum (zero step click):
-        // Smoothly absorbs prior string energy while pick touches the vibrating wire before slip-release.
-        if self.repluck_damp_samples > 0 {
-            let damp_step = exp_f32(-1.45 / (self.repluck_damp_total as f32).max(16.0));
-            g_y *= damp_step.max(0.65);
-            g_x *= damp_step.max(0.70);
-        }
-
         // Smooth hf_y / hf_x (~4 ms 1-pole) so NoteOff / PalmMute / Staccato never cause a 1-sample
         // jump in filter phase delay `tau_lp_y` (eliminates all release & articulation phase-jump clicks!)
         self.hf_smooth_y += (hf_y - self.hf_smooth_y) * self.hf_slew;
@@ -1263,13 +1258,19 @@ impl PhysicalString {
             self.exc_lpf_state2 = (1.0 - a2) * self.exc_lpf_state + a2 * self.exc_lpf_state2;
             let mut shaped = self.exc_lpf_state2 * 1.10;
 
-            // Silky, warm band-limited (~2.4 kHz) tortoiseshell-on-bronze pick contact (zero hissy white noise!)
+            // Silky, warm band-limited (~2.4 kHz) tortoiseshell-on-bronze pick contact (zero raw HF white-noise spikes!)
             if self.exc_noise_samples > 0 {
                 let n = rng.next_bipolar();
                 let hp = n - self.exc_noise_hp_prev;
                 self.exc_noise_hp_prev = n * 0.55;
                 let env = (self.exc_noise_samples as f32) / (self.exc_noise_total as f32).max(1.0);
-                let burst = hp * env * env * self.exc_noise_gain;
+                // Smooth onset ramp over first few samples so Brush/DeadNote never creates a 1-sample step click
+                let elapsed = (self.exc_noise_total.saturating_sub(self.exc_noise_samples)) as f32;
+                let att = clamp((elapsed + 1.0) / 16.0, 0.0, 1.0);
+                let burst_raw = hp * att * env * env * self.exc_noise_gain;
+                self.exc_noise_lp_state =
+                    (1.0 - self.air_lp_a) * burst_raw + self.air_lp_a * self.exc_noise_lp_state;
+                let burst = self.exc_noise_lp_state;
                 let air_scale = if self.is_dead_or_brush { 0.020 } else { 0.030 };
                 shaped += burst * if self.is_dead_or_brush { 0.28 } else { 0.20 };
                 let raw_air = burst * air_scale * (self.exc_amp_y + self.exc_amp_x);
@@ -1277,6 +1278,7 @@ impl PhysicalString {
                 airborne_pick += self.exc_air_lp_state;
                 self.exc_noise_samples -= 1;
             } else {
+                self.exc_noise_lp_state *= self.air_lp_a;
                 self.exc_air_lp_state *= self.air_lp_a;
                 airborne_pick += self.exc_air_lp_state;
             }
