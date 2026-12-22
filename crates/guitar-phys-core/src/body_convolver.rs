@@ -63,8 +63,9 @@ pub struct BodyConvolver {
     tail_l: [f32; PART_LEN],
     tail_r: [f32; PART_LEN],
 
-    // Wooden body-tap lowpass shaper (~400 Hz)
+    // 2-stage smooth wooden body-tap lowpass shaper (~380 Hz, C1-smooth rise -> zero 1-sample tap kink!)
     tap_lpf_state: f32,
+    tap_lpf_state2: f32,
     tap_lpf_a: f32,
 
     // Real-time parametric Helmholtz A0 peaking trim biquad (L/R)
@@ -182,6 +183,7 @@ impl BodyConvolver {
             tail_l: [0.0; PART_LEN],
             tail_r: [0.0; PART_LEN],
             tap_lpf_state: 0.0,
+            tap_lpf_state2: 0.0,
             tap_lpf_a: 0.94,
             air_b0: 1.0,
             air_b1: 0.0,
@@ -270,6 +272,7 @@ impl BodyConvolver {
         self.tail_l = [0.0; PART_LEN];
         self.tail_r = [0.0; PART_LEN];
         self.tap_lpf_state = 0.0;
+        self.tap_lpf_state2 = 0.0;
         self.air_x1_l = 0.0;
         self.air_x2_l = 0.0;
         self.air_y1_l = 0.0;
@@ -810,8 +813,10 @@ impl BodyConvolver {
         self.shelf_gain += (self.shelf_gain_target - self.shelf_gain) * ps;
 
         self.tap_lpf_state =
-            (1.0 - self.tap_lpf_a) * sanitize(body_tap) + self.tap_lpf_a * self.tap_lpf_state;
-        let drive = bf * self.body_drive_gain + self.tap_lpf_state * 1.65;
+            sanitize((1.0 - self.tap_lpf_a) * sanitize(body_tap) + self.tap_lpf_a * self.tap_lpf_state);
+        self.tap_lpf_state2 =
+            sanitize((1.0 - self.tap_lpf_a) * self.tap_lpf_state + self.tap_lpf_a * self.tap_lpf_state2);
+        let drive = bf * self.body_drive_gain + self.tap_lpf_state2 * 1.90;
 
         let (ir_l, ir_r) = self.convolve_raw(drive);
 

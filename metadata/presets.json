@@ -430,16 +430,16 @@
           { "inharmonicity_b": 0.000032, "decay_y_sec": 1.45, "decay_x_sec": 4.2, "hf_loss_y": 0.245, "hf_loss_x": 0.155, "pol_detune_cents": 0.72, "pol_coupling": 0.0046, "bridge_admittance": 1.06, "wound_factor": 0.00, "relative_gain": 1.10 },
           { "inharmonicity_b": 0.000028, "decay_y_sec": 1.70, "decay_x_sec": 4.8, "hf_loss_y": 0.225, "hf_loss_x": 0.142, "pol_detune_cents": 0.66, "pol_coupling": 0.0042, "bridge_admittance": 1.04, "wound_factor": 0.00, "relative_gain": 1.08 },
           { "inharmonicity_b": 0.000024, "decay_y_sec": 1.95, "decay_x_sec": 5.4, "hf_loss_y": 0.205, "hf_loss_x": 0.130, "pol_detune_cents": 0.60, "pol_coupling": 0.0038, "bridge_admittance": 1.02, "wound_factor": 0.00, "relative_gain": 1.04 },
-          { "inharmonicity_b": 0.000026, "decay_y_sec": 2.25, "decay_x_sec": 6.1, "hf_loss_y": 0.104, "hf_loss_x": 0.060, "pol_detune_cents": 0.54, "pol_coupling": 0.0035, "bridge_admittance": 1.00, "wound_factor": 0.85, "relative_gain": 0.92 },
-          { "inharmonicity_b": 0.000022, "decay_y_sec": 2.60, "decay_x_sec": 6.8, "hf_loss_y": 0.098, "hf_loss_x": 0.056, "pol_detune_cents": 0.48, "pol_coupling": 0.0032, "bridge_admittance": 0.96, "wound_factor": 0.95, "relative_gain": 0.86 },
-          { "inharmonicity_b": 0.000018, "decay_y_sec": 2.95, "decay_x_sec": 7.6, "hf_loss_y": 0.092, "hf_loss_x": 0.052, "pol_detune_cents": 0.44, "pol_coupling": 0.0030, "bridge_admittance": 0.94, "wound_factor": 1.00, "relative_gain": 0.82 }
+          { "inharmonicity_b": 0.000026, "decay_y_sec": 2.25, "decay_x_sec": 6.1, "hf_loss_y": 0.114, "hf_loss_x": 0.066, "pol_detune_cents": 0.54, "pol_coupling": 0.0035, "bridge_admittance": 1.00, "wound_factor": 0.85, "relative_gain": 0.92 },
+          { "inharmonicity_b": 0.000022, "decay_y_sec": 2.60, "decay_x_sec": 6.8, "hf_loss_y": 0.108, "hf_loss_x": 0.062, "pol_detune_cents": 0.48, "pol_coupling": 0.0032, "bridge_admittance": 0.96, "wound_factor": 0.95, "relative_gain": 0.86 },
+          { "inharmonicity_b": 0.000018, "decay_y_sec": 2.95, "decay_x_sec": 7.6, "hf_loss_y": 0.102, "hf_loss_x": 0.058, "pol_detune_cents": 0.44, "pol_coupling": 0.0030, "bridge_admittance": 0.94, "wound_factor": 1.00, "relative_gain": 0.82 }
         ],
         "excitation": {
           "pick_pulse_ms_soft": 2.9,
           "pick_pulse_ms_hard": 1.15,
           "pick_lpf_hz_soft": 1350.0,
           "pick_lpf_hz_hard": 4600.0,
-          "pick_noise_gain": 0.06,
+          "pick_noise_gain": 0.025,
           "finger_pulse_ms": 3.1,
           "finger_lpf_hz": 1950.0,
           "nail_transient_gain": 0.07,

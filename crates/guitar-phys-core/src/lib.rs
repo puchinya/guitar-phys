@@ -675,7 +675,7 @@ impl GuitarEngine {
                 let c = clamp(v, 0.0, 1.0);
                 if c >= 0.5 && self.cc_damper_prev < 0.5 {
                     for s in &mut self.strings {
-                        s.trigger_hard_mute(0.010, 0.0025);
+                        s.trigger_hard_mute(0.012, 0.0010);
                     }
                 }
                 self.cc_damper_prev = c;
@@ -1940,77 +1940,83 @@ mod tests {
         assert!(max_d3 < 0.025, "high-fret lead melody/legato had sharp click/transient: max_d3={}", max_d3);
         assert!(g5_hf < 0.055, "high-fret G5 sustain was overly metallic/brittle: d2/rms={}", g5_hf);
 
-        // 2. Nylon classical arpeggio + damper + fret change must have zero damper chop click and silky HF rolloff.
-        let mut neng = Box::new(GuitarEngine::new(&PROFILE_NYLON_CLASSICAL));
-        neng.prepare(48_000.0, 128);
-        neng.reset(1010);
-        neng.set_plain_parameter(GuitarParamId::FingerMix, 0.92);
-        neng.set_plain_parameter(GuitarParamId::PickNoise, 0.05);
-        neng.set_plain_parameter(GuitarParamId::FretBuzz, 0.05);
-        neng.set_plain_parameter(GuitarParamId::RoomMix, 0.50);
-        let ntot = 48_000usize;
-        let mut nl = vec![0.0f32; ntot];
-        let mut nr = vec![0.0f32; ntot];
-        // Ringing bass E2 + melody A4
-        neng.handle_event(GuitarEvent::NoteOn {
-            event_id: 1,
-            pitch_semitones: 40.0,
-            velocity: 0.80,
-            articulation: Articulation::LetRing,
-            string: Some(6),
-            fret: Some(0),
-            pick_direction: PickDirection::Thumb,
-            harmonic_node: 0,
-        });
-        neng.handle_event(GuitarEvent::NoteOn {
-            event_id: 2,
-            pitch_semitones: 69.0,
-            velocity: 0.82,
-            articulation: Articulation::LetRing,
-            string: Some(1),
-            fret: Some(5),
-            pick_direction: PickDirection::Finger,
-            harmonic_node: 0,
-        });
-        neng.process_block(&mut nl[..14_400], &mut nr[..14_400]);
-        // Same-string fret change A4 -> G4 while ringing
-        neng.handle_event(GuitarEvent::NoteOn {
-            event_id: 3,
-            pitch_semitones: 67.0,
-            velocity: 0.80,
-            articulation: Articulation::LetRing,
-            string: Some(1),
-            fret: Some(3),
-            pick_direction: PickDirection::Finger,
-            harmonic_node: 0,
-        });
-        neng.process_block(&mut nl[14_400..28_800], &mut nr[14_400..28_800]);
-        // Damper while bass + treble are ringing loudly
-        neng.handle_event(GuitarEvent::ControllerDamper(1.0));
-        neng.process_block(&mut nl[28_800..ntot], &mut nr[28_800..ntot]);
+        // Verify zero damper chop click across multiple waveform phases (catches 1-sample g_y step bugs!)
+        for &phase_off in &[0usize, 23, 57, 113] {
+            let mut neng = Box::new(GuitarEngine::new(&PROFILE_NYLON_CLASSICAL));
+            neng.prepare(48_000.0, 128);
+            neng.reset(1010);
+            neng.set_plain_parameter(GuitarParamId::FingerMix, 0.92);
+            neng.set_plain_parameter(GuitarParamId::PickNoise, 0.05);
+            neng.set_plain_parameter(GuitarParamId::FretBuzz, 0.05);
+            neng.set_plain_parameter(GuitarParamId::RoomMix, 0.50);
+            let ntot = 48_000usize;
+            let mut nl = vec![0.0f32; ntot];
+            let mut nr = vec![0.0f32; ntot];
+            neng.handle_event(GuitarEvent::NoteOn {
+                event_id: 1,
+                pitch_semitones: 40.0,
+                velocity: 0.80,
+                articulation: Articulation::LetRing,
+                string: Some(6),
+                fret: Some(0),
+                pick_direction: PickDirection::Thumb,
+                harmonic_node: 0,
+            });
+            neng.handle_event(GuitarEvent::NoteOn {
+                event_id: 2,
+                pitch_semitones: 69.0,
+                velocity: 0.82,
+                articulation: Articulation::LetRing,
+                string: Some(1),
+                fret: Some(5),
+                pick_direction: PickDirection::Finger,
+                harmonic_node: 0,
+            });
+            neng.process_block(&mut nl[..14_400], &mut nr[..14_400]);
+            neng.handle_event(GuitarEvent::NoteOn {
+                event_id: 3,
+                pitch_semitones: 67.0,
+                velocity: 0.80,
+                articulation: Articulation::LetRing,
+                string: Some(1),
+                fret: Some(3),
+                pick_direction: PickDirection::Finger,
+                harmonic_node: 0,
+            });
+            let damp_at = 28_800 + phase_off;
+            neng.process_block(&mut nl[14_400..damp_at], &mut nr[14_400..damp_at]);
+            neng.handle_event(GuitarEvent::ControllerDamper(1.0));
+            neng.process_block(&mut nl[damp_at..ntot], &mut nr[damp_at..ntot]);
 
-        // Verify zero damper chop click in [28_800..30_500]
-        let mut damper_d3 = 0.0f32;
-        for i in 28_803..30_500 {
-            let d3l = (nl[i] - 3.0 * nl[i - 1] + 3.0 * nl[i - 2] - nl[i - 3]).abs();
-            let d3r = (nr[i] - 3.0 * nr[i - 1] + 3.0 * nr[i - 2] - nr[i - 3]).abs();
-            damper_d3 = damper_d3.max(d3l).max(d3r);
-        }
-        assert!(damper_d3 < 0.0012, "nylon damper created audible click: damper_d3={}", damper_d3);
+            let mut damper_d3 = 0.0f32;
+            for i in (damp_at.saturating_sub(2))..(damp_at + 1700) {
+                let d3l = (nl[i] - 3.0 * nl[i - 1] + 3.0 * nl[i - 2] - nl[i - 3]).abs();
+                let d3r = (nr[i] - 3.0 * nr[i - 1] + 3.0 * nr[i - 2] - nr[i - 3]).abs();
+                damper_d3 = damper_d3.max(d3l).max(d3r);
+            }
+            assert!(
+                damper_d3 < 0.0006,
+                "nylon damper created audible click at phase_off={}: damper_d3={}",
+                phase_off,
+                damper_d3
+            );
 
-        // Verify silky nylon sustain (no metallic 3-6 kHz wire ring) in A4 sustain [4800..12000]
-        let mut d2_sq = 0.0f32;
-        let mut sig_sq = 0.0f32;
-        for i in 4800..12_000 {
-            let m0 = 0.5 * (nl[i] + nr[i]);
-            let m1 = 0.5 * (nl[i - 1] + nr[i - 1]);
-            let m2 = 0.5 * (nl[i - 2] + nr[i - 2]);
-            let d2 = m0 - 2.0 * m1 + m2;
-            d2_sq += d2 * d2;
-            sig_sq += m0 * m0;
+            if phase_off == 0 {
+                // Verify silky nylon sustain (no metallic 3-6 kHz wire ring) in A4 sustain [4800..12000]
+                let mut d2_sq = 0.0f32;
+                let mut sig_sq = 0.0f32;
+                for i in 4800..12_000 {
+                    let m0 = 0.5 * (nl[i] + nr[i]);
+                    let m1 = 0.5 * (nl[i - 1] + nr[i - 1]);
+                    let m2 = 0.5 * (nl[i - 2] + nr[i - 2]);
+                    let d2 = m0 - 2.0 * m1 + m2;
+                    d2_sq += d2 * d2;
+                    sig_sq += m0 * m0;
+                }
+                let nylon_hf = (d2_sq / (sig_sq + 1e-12)).sqrt();
+                assert!(nylon_hf < 0.012, "nylon A4 sustain had excessive HF wire ring: d2/rms={}", nylon_hf);
+            }
         }
-        let nylon_hf = (d2_sq / (sig_sq + 1e-12)).sqrt();
-        assert!(nylon_hf < 0.015, "nylon A4 sustain had excessive HF wire ring: d2/rms={}", nylon_hf);
     }
 
     #[test]

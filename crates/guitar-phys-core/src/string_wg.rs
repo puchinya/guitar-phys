@@ -130,6 +130,8 @@ pub struct PhysicalString {
     lp_x2: f32,
     hf_smooth_y: f32,
     hf_smooth_x: f32,
+    g_smooth_y: f32,
+    g_smooth_x: f32,
     disp_x1_y: [f32; 3],
     disp_y1_y: [f32; 3],
     disp_x1_x: [f32; 3],
@@ -259,6 +261,8 @@ impl PhysicalString {
             lp_x2: 0.0,
             hf_smooth_y: 0.09,
             hf_smooth_x: 0.05,
+            g_smooth_y: 0.995,
+            g_smooth_x: 0.997,
             disp_x1_y: [0.0; 3],
             disp_y1_y: [0.0; 3],
             disp_x1_x: [0.0; 3],
@@ -385,6 +389,8 @@ impl PhysicalString {
         self.lp_x2 = 0.0;
         self.hf_smooth_y = 0.09;
         self.hf_smooth_x = 0.05;
+        self.g_smooth_y = 0.995;
+        self.g_smooth_x = 0.997;
         self.disp_x1_y = [0.0; 3];
         self.disp_y1_y = [0.0; 3];
         self.disp_x1_x = [0.0; 3];
@@ -752,7 +758,15 @@ impl PhysicalString {
             1.0 + angle_var * 0.070
         };
         let slip_bias = if p.pick_direction == PickDirection::Up { -0.015 } else { 0.012 };
-        self.exc_slip_ratio = clamp(0.835 + slip_bias + angle_var * 0.025, 0.79, 0.875);
+        let is_classical_nylon = exc_prof.finger_lpf_hz < 2200.0;
+        // Soft finger/nylon releases smoothly (0.64..0.72) -> zero glassy 3-6 kHz harpsichord edge;
+        // Pick releases crisply (0.80..0.86) for authentic steel-string bite.
+        let base_slip = if is_classical_nylon {
+            0.64 + 0.14 * (1.0 - finger_amt)
+        } else {
+            0.835 - 0.11 * finger_amt + slip_bias
+        };
+        self.exc_slip_ratio = clamp(base_slip + angle_var * 0.020, 0.60, 0.865);
 
         // String-gauge-scaled pluck slip duration with subtle per-note human micro-variation:
         // Plain treble strings (1-2) slip crisply (0.65-1.25 ms) without needle-sharp piezo spikes,
@@ -771,17 +785,25 @@ impl PhysicalString {
         // Physical high-fret warmth: shorter vibrating length increases relative pick/finger contact width,
         // keeping upper-neck notes (frets 10-15) sweet and singing instead of brittle/metallic.
         let fret_warmth = 1.0 - clamp((new_fret as f32) * 0.022, 0.0, 0.30);
-        let plain_sparkle = 1.0 + (1.0 - str_prof.wound_factor) * 0.08;
-        // Classical nylon material split: silver-wound basses (4-6) open crisper than warm, hollow plain nylon trebles (1-3)
-        let is_classical_nylon = exc_prof.finger_lpf_hz < 2200.0;
+        let plain_sparkle = if is_classical_nylon {
+            1.0
+        } else {
+            1.0 + (1.0 - str_prof.wound_factor) * 0.08
+        };
+        // Classical nylon material split: silver-wound basses (4-6) stay crisp while plain nylon trebles (1-3) stay silky warm
         let nylon_split = if is_classical_nylon {
-            if str_prof.wound_factor > 0.7 { 1.18 } else { 0.94 }
+            if str_prof.wound_factor > 0.7 { 1.08 } else { 0.86 }
         } else {
             1.0
         };
+        let finger_lpf_scale = if is_classical_nylon {
+            0.78 + 0.82 * vel_bright
+        } else {
+            0.95 + 1.25 * vel_bright
+        };
         let pm_bite = if p.articulation == Articulation::PalmMute { 1.12 } else { 1.0 };
         let lpf_hz = (pick_lpf * (1.0 - finger_amt)
-            + (exc_prof.finger_lpf_hz * (0.95 + 1.25 * vel_bright)) * finger_amt)
+            + (exc_prof.finger_lpf_hz * finger_lpf_scale) * finger_amt)
             * fret_warmth
             * plain_sparkle
             * nylon_split
@@ -852,53 +874,59 @@ impl PhysicalString {
             self.exc_amp_x = vel_gain * x_ratio * 0.96;
             self.exc_lpf_a = one_pole_coeff(lpf_hz, self.sample_rate);
 
-            // Tactile pick/nail-on-winding micro-scrape (ultra-brief 1.5-3.2 ms band-limited contact -> natural grit, zero hiss!)
+            // Tactile pick-on-winding micro-scrape (stronger on steel pick, silky quiet on finger/thumb nylon -> zero scratch!)
             let wound_boost = 0.70 + 0.92 * str_prof.wound_factor;
             let thumb_soft = if p.pick_direction == PickDirection::Thumb {
-                if str_prof.wound_factor > 0.7 { 0.62 } else { 0.35 }
+                if is_classical_nylon { 0.22 } else { 0.45 }
             } else {
                 1.0
             };
-            let pick_noise_scale = (1.0 - 0.50 * finger_amt) * thumb_soft * p.pick_noise * exc_prof.pick_noise_gain;
+            let finger_quiet = if is_classical_nylon {
+                1.0 - 0.85 * finger_amt
+            } else {
+                1.0 - 0.65 * finger_amt
+            };
+            let pick_noise_scale = finger_quiet * thumb_soft * p.pick_noise * exc_prof.pick_noise_gain;
             let harm_touch = if p.articulation == Articulation::Harmonic { 0.04 * vel } else { 0.0 };
             self.exc_noise_gain =
-                pick_noise_scale * wound_boost * (0.28 + 0.72 * eff_hardness) * vel_bright * 1.55 + harm_touch;
+                pick_noise_scale * wound_boost * (0.28 + 0.72 * eff_hardness) * vel_bright * 1.50 + harm_touch;
             self.exc_noise_samples = ((self.sample_rate * (0.0015 + 0.0019 * eff_vel)) as u32).clamp(18, 200);
             self.exc_noise_total = self.exc_noise_samples.max(1);
 
             // Tactile fingernail / pick-edge release glint (band-limited, softened at high frets, p-i-m-a varied)
             let contact_amt = 0.32 + 0.68 * finger_amt;
-            let nail_micro = 1.0 + finger_cycle * 0.18 * finger_amt + angle_var * 0.10;
+            let nail_micro = 1.0 + finger_cycle * 0.16 * finger_amt + angle_var * 0.08;
+            let nylon_nail_scale = if is_classical_nylon { 0.45 } else { 1.0 };
             self.exc_nail_gain = contact_amt
                 * exc_prof.nail_transient_gain
+                * nylon_nail_scale
                 * vel_bright
                 * fret_warmth
                 * fret_warmth
                 * nail_micro
                 * (0.68 + 0.32 * (1.0 - str_prof.wound_factor));
-            self.exc_nail_freq_scale = clamp(exc_prof.finger_lpf_hz / 2800.0, 0.58, 1.05);
+            self.exc_nail_freq_scale = clamp(exc_prof.finger_lpf_hz / 2800.0, 0.52, 1.05);
             let nail_dur_sec = (0.00078 + 0.00028 * str_prof.wound_factor) / self.exc_nail_freq_scale;
             self.exc_nail_samples = ((self.sample_rate * nail_dur_sec) as u32).clamp(14, 96);
             self.exc_nail_total = self.exc_nail_samples.max(1);
             self.exc_nail_lp_state = 0.0;
             self.comb_flush_samples = 0;
 
-            // Palm mute: tight woody pitched chug; nylon trebles: warm cedar/spruce pop-thock; steel: bridge knock
+            // Palm mute: tight woody pitched chug; steel pick: bridge knock; soft finger/nylon: gentle bridge touch
             if p.articulation == Articulation::PalmMute {
                 self.pending_body_tap += 0.068 * vel_gain * (0.65 + 0.35 * str_prof.wound_factor);
-            } else if is_classical_nylon && str_prof.wound_factor < 0.2 {
-                self.pending_body_tap += (0.044 * vel_gain) * (0.60 + 0.40 * vel_bright);
             } else {
-                self.pending_body_tap += 0.032 * vel_gain * (0.55 + 0.45 * vel_bright);
+                let tap_soft = 1.0 - 0.65 * finger_amt;
+                self.pending_body_tap += 0.030 * vel_gain * tap_soft * (0.55 + 0.45 * vel_bright);
             }
 
-            // Subtle, tasteful finger-shift squeak on chord/position shifts (>= 2 frets) on wound strings
+            // Subtle, tasteful finger-shift squeak on steel chord/position shifts (>= 3 frets) on wound strings
             let fret_jump = (new_fret - prev_fret).abs();
-            if was_active && fret_jump >= 2 && str_prof.wound_factor > 0.65 {
+            if was_active && !is_classical_nylon && fret_jump >= 3 && str_prof.wound_factor > 0.65 {
                 self.squeak_env = clamp(
-                    self.squeak_env + str_prof.wound_factor * (0.045 + 0.018 * (fret_jump as f32).min(6.0)) * vel,
+                    self.squeak_env + str_prof.wound_factor * (0.032 + 0.014 * (fret_jump as f32).min(6.0)) * vel,
                     0.0,
-                    0.26,
+                    0.22,
                 );
             }
         }
@@ -1189,7 +1217,7 @@ impl PhysicalString {
             t60_x = t60_x.min(0.38);
             hf_y = hf_y.max(0.28);
             hf_x = hf_x.max(0.26);
-        } else if !self.note_held && !let_ring_active && !self.is_dead_or_brush {
+        } else if !self.note_held && !let_ring_active && !self.is_dead_or_brush && self.hard_mute_remaining == 0 {
             // Release-velocity-responsive left-hand damping: brisk lift damps cleanly (~52 ms),
             // gentle lift settles smoothly (~98 ms) without abrupt dry cutoffs.
             let rel_scale = 1.15 - 0.55 * self.release_vel;
@@ -1224,20 +1252,36 @@ impl PhysicalString {
         let mut g_y = clamp(exp_f32(-6.907755 / (t60_y * f0_y).max(0.5)), 0.15, 0.9997);
         let mut g_x = clamp(exp_f32(-6.907755 / (t60_x * f0_x).max(0.5)), 0.15, 0.9998);
 
-        // Hard mute (.m / damper): smooth per-sample output & loop attenuation to -65 dB before clear (zero click!)
+        // Hard mute (.m / damper): C1-continuous raised-cosine fade from 1.0 -> 0.0 (zero 1-sample step click
+        // at damper onset AND zero step at waveguide clear, at ANY waveform phase!)
         let mut mute_out_scale = 1.0f32;
         let mut finish_hard_mute = false;
         if self.hard_mute_remaining > 0 {
-            self.hard_mute_env *= self.hard_mute_decay;
-            mute_out_scale = self.hard_mute_env;
-            g_y *= 0.86;
-            g_x *= 0.86;
-            hf_y = hf_y.max(0.42);
-            hf_x = hf_x.max(0.42);
+            let total = (self.hard_mute_total as f32).max(1.0);
+            let elapsed = (self.hard_mute_total.saturating_sub(self.hard_mute_remaining) + 1) as f32;
+            let u = clamp(elapsed / total, 0.0, 1.0);
+            mute_out_scale = 0.5 * (1.0 + cos_f32(PI * u));
+            self.hard_mute_env = mute_out_scale;
+            let fade_in = 1.0 - mute_out_scale;
+            let damp_ramp = 1.0 - 0.14 * fade_in;
+            g_y *= damp_ramp;
+            g_x *= damp_ramp;
+            hf_y = hf_y + (0.42 - hf_y).max(0.0) * fade_in;
+            hf_x = hf_x + (0.42 - hf_x).max(0.0) * fade_in;
             self.hard_mute_remaining -= 1;
             if self.hard_mute_remaining == 0 {
                 finish_hard_mute = true;
             }
+        }
+
+        // Smooth loop gain g_y / g_x (~3.8 ms 1-pole, snapped on fresh pluck) so NoteOff / Damper /
+        // PalmMute / Staccato NEVER create a 1-sample amplitude step discontinuity on ringing bass strings!
+        if self.age_samples == 0 {
+            self.g_smooth_y = g_y;
+            self.g_smooth_x = g_x;
+        } else {
+            self.g_smooth_y += (g_y - self.g_smooth_y) * self.hf_slew;
+            self.g_smooth_x += (g_x - self.g_smooth_x) * self.hf_slew;
         }
 
         // Smooth hf_y / hf_x (~4 ms 1-pole) so NoteOff / PalmMute / Staccato never cause a 1-sample
@@ -1280,8 +1324,8 @@ impl PhysicalString {
         self.lp_x = sanitize((1.0 - hf_stage_x) * delayed_x + hf_stage_x * self.lp_x);
         self.lp_x2 = sanitize((1.0 - hf_stage_x) * self.lp_x + hf_stage_x * self.lp_x2);
 
-        let mut filt_y = self.lp_y2 * g_y;
-        let mut filt_x = self.lp_x2 * g_x;
+        let mut filt_y = self.lp_y2 * self.g_smooth_y;
+        let mut filt_x = self.lp_x2 * self.g_smooth_x;
 
         // 3-stage cascaded dispersion allpass filter (authentic steel-string stiffness shimmer)
         for st in 0..3 {
@@ -1492,7 +1536,7 @@ impl PhysicalString {
             let r_sq = clamp(exp_f32(-PI * f_sq / (q_soft * self.sample_rate)), 0.0, 0.990);
             let a1_sq = -2.0 * r_sq * cos_f32(TWO_PI * f_sq / self.sample_rate);
             let a2_sq = r_sq * r_sq;
-            let n = rng.next_bipolar() * self.squeak_env * gp.squeak_level * 0.042;
+            let n = rng.next_bipolar() * self.squeak_env * gp.squeak_level * 0.032;
             let y_sq = (1.0 - r_sq) * (n - self.squeak_bp_x2) - a1_sq * self.squeak_bp_y1 - a2_sq * self.squeak_bp_y2;
             self.squeak_bp_x2 = self.squeak_bp_x1;
             self.squeak_bp_x1 = n;
