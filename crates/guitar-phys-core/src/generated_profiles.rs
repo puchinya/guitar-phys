@@ -409,7 +409,7 @@ pub const PROFILE_NYLON_CLASSICAL: GuitarProfile = GuitarProfile {
         pick_pulse_ms_hard: 1.15f32,
         pick_lpf_hz_soft: 1350.0f32,
         pick_lpf_hz_hard: 4600.0f32,
-        pick_noise_gain: 0.025f32,
+        pick_noise_gain: 0.04f32,
         finger_pulse_ms: 3.1f32,
         finger_lpf_hz: 1950.0f32,
         nail_transient_gain: 0.07f32,

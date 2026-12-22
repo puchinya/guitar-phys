@@ -743,35 +743,51 @@ impl PhysicalString {
             PickDirection::Auto => p.finger_mix,
         };
 
-        // Velocity-dependent hardness & brightness (wider musical dynamic timbre spread: warm pp -> crisp ff)
-        let vel_bright = clamp(eff_vel * eff_vel * 0.78 + eff_vel * 0.22, 0.04, 1.0);
-        let eff_hardness = clamp(p.pick_hardness * (0.30 + 0.85 * eff_vel), 0.0, 1.0);
+        let is_classical_nylon = exc_prof.finger_lpf_hz < 2200.0;
 
-        // Per-pluck organic exciter micro-variation (p-i-m-a finger alternation & pick-angle nuance):
-        // Prevents mechanical "identical pluck" uniformity on repeated arpeggios & strums while remaining deterministic.
+        // Velocity-dependent hardness & brightness
+        let vel_bright = if is_classical_nylon {
+            clamp(eff_vel * eff_vel * 0.70 + eff_vel * 0.30, 0.05, 1.0)
+        } else {
+            clamp(eff_vel * eff_vel * 0.78 + eff_vel * 0.22, 0.04, 1.0)
+        };
+        let eff_hardness = if is_classical_nylon {
+            clamp(p.pick_hardness * (0.35 + 0.80 * eff_vel), 0.0, 1.0)
+        } else {
+            clamp(p.pick_hardness * (0.30 + 0.85 * eff_vel), 0.0, 1.0)
+        };
+
+        // Per-pluck organic exciter micro-variation for steel models (p-i-m-a & pick-angle nuance).
+        // Classical nylon preserves exact clean v0.1.1 excitation stability with zero extra coloration.
         self.pluck_count = self.pluck_count.wrapping_add(1);
-        let finger_cycle = ((self.pluck_count % 3) as f32) - 1.0; // -1.0 (i), 0.0 (m), +1.0 (a)
-        let angle_var = rng.next_bipolar();
-        let lpf_micro = if finger_amt > 0.5 {
+        let finger_cycle = if is_classical_nylon {
+            0.0
+        } else {
+            ((self.pluck_count % 3) as f32) - 1.0
+        };
+        let angle_var = if is_classical_nylon { 0.0 } else { rng.next_bipolar() };
+        let lpf_micro = if is_classical_nylon {
+            1.0
+        } else if finger_amt > 0.5 {
             1.0 + finger_cycle * 0.075 + angle_var * 0.055
         } else {
             1.0 + angle_var * 0.070
         };
         let slip_bias = if p.pick_direction == PickDirection::Up { -0.015 } else { 0.012 };
-        let is_classical_nylon = exc_prof.finger_lpf_hz < 2200.0;
-        // Soft finger/nylon releases smoothly (0.64..0.72) -> zero glassy 3-6 kHz harpsichord edge;
-        // Pick releases crisply (0.80..0.86) for authentic steel-string bite.
-        let base_slip = if is_classical_nylon {
-            0.64 + 0.14 * (1.0 - finger_amt)
+        self.exc_slip_ratio = if is_classical_nylon {
+            0.84
         } else {
-            0.835 - 0.11 * finger_amt + slip_bias
+            clamp(0.835 - 0.11 * finger_amt + slip_bias + angle_var * 0.020, 0.68, 0.865)
         };
-        self.exc_slip_ratio = clamp(base_slip + angle_var * 0.020, 0.60, 0.865);
 
         // String-gauge-scaled pluck slip duration with subtle per-note human micro-variation:
         // Plain treble strings (1-2) slip crisply (0.65-1.25 ms) without needle-sharp piezo spikes,
         // while thick wound bass strings (3-6) release in warm 1.1-2.1 ms.
-        let pulse_jitter = 1.0 + rng.next_bipolar() * 0.11 - finger_cycle * 0.03 * finger_amt;
+        let pulse_jitter = if is_classical_nylon {
+            1.0 + rng.next_bipolar() * 0.09
+        } else {
+            1.0 + rng.next_bipolar() * 0.11 - finger_cycle * 0.03 * finger_amt
+        };
         let gauge_pulse_scale = (0.58 + 0.42 * str_prof.wound_factor) * pulse_jitter;
         let pick_ms = (exc_prof.pick_pulse_ms_soft
             + (exc_prof.pick_pulse_ms_hard - exc_prof.pick_pulse_ms_soft) * eff_hardness)
@@ -779,25 +795,21 @@ impl PhysicalString {
         let finger_ms = exc_prof.finger_pulse_ms * (0.56 + 0.44 * str_prof.wound_factor) * pulse_jitter;
         let pulse_ms = pick_ms * (1.0 - finger_amt) + finger_ms * finger_amt;
 
-        let pick_lpf = (exc_prof.pick_lpf_hz_soft * 0.78)
-            + (exc_prof.pick_lpf_hz_hard * 1.04 - exc_prof.pick_lpf_hz_soft * 0.78)
-                * clamp(eff_hardness * vel_bright, 0.0, 1.0);
+        let pick_lpf = if is_classical_nylon {
+            (exc_prof.pick_lpf_hz_soft * 0.85)
+                + (exc_prof.pick_lpf_hz_hard * 1.00 - exc_prof.pick_lpf_hz_soft * 0.85)
+                    * clamp(eff_hardness * vel_bright, 0.0, 1.0)
+        } else {
+            (exc_prof.pick_lpf_hz_soft * 0.78)
+                + (exc_prof.pick_lpf_hz_hard * 1.04 - exc_prof.pick_lpf_hz_soft * 0.78)
+                    * clamp(eff_hardness * vel_bright, 0.0, 1.0)
+        };
         // Physical high-fret warmth: shorter vibrating length increases relative pick/finger contact width,
         // keeping upper-neck notes (frets 10-15) sweet and singing instead of brittle/metallic.
         let fret_warmth = 1.0 - clamp((new_fret as f32) * 0.022, 0.0, 0.30);
-        let plain_sparkle = if is_classical_nylon {
-            1.0
-        } else {
-            1.0 + (1.0 - str_prof.wound_factor) * 0.08
-        };
-        // Classical nylon material split: wound basses stay warm & clean (1.0), plain nylon trebles extra silky (0.88)
-        let nylon_split = if is_classical_nylon {
-            if str_prof.wound_factor > 0.7 { 1.00 } else { 0.88 }
-        } else {
-            1.0
-        };
+        let plain_sparkle = 1.0 + (1.0 - str_prof.wound_factor) * 0.08;
         let finger_lpf_scale = if is_classical_nylon {
-            0.78 + 0.82 * vel_bright
+            1.05 + 1.15 * vel_bright
         } else {
             0.95 + 1.25 * vel_bright
         };
@@ -806,7 +818,6 @@ impl PhysicalString {
             + (exc_prof.finger_lpf_hz * finger_lpf_scale) * finger_amt)
             * fret_warmth
             * plain_sparkle
-            * nylon_split
             * pm_bite
             * lpf_micro;
 
@@ -866,7 +877,11 @@ impl PhysicalString {
             } else {
                 0.0
             };
-            let pos_jitter = rng.next_bipolar() * 0.018 + finger_cycle * 0.012 * finger_amt;
+            let pos_jitter = if is_classical_nylon {
+                rng.next_bipolar() * 0.013
+            } else {
+                rng.next_bipolar() * 0.018 + finger_cycle * 0.012 * finger_amt
+            };
             self.exc_pick_pos = clamp(p.pick_position + dir_pos_offset + pos_jitter, 0.05, 0.50);
             self.exc_total_samples = ((self.sample_rate * pulse_ms * 0.001) as u32).clamp(10, 400);
             self.exc_pos = 0;
@@ -874,50 +889,51 @@ impl PhysicalString {
             self.exc_amp_x = vel_gain * x_ratio * 0.96;
             self.exc_lpf_a = one_pole_coeff(lpf_hz, self.sample_rate);
 
-            // Tactile pick-on-winding micro-scrape (stronger on steel pick, silky quiet on finger/thumb nylon -> zero scratch!)
-            let wound_boost = 0.70 + 0.92 * str_prof.wound_factor;
+            // Tactile pick-on-winding micro-scrape (stronger on steel pick, exact clean v0.1.1 quiet on nylon!)
+            let wound_boost = if is_classical_nylon {
+                0.78 + 0.65 * str_prof.wound_factor
+            } else {
+                0.70 + 0.92 * str_prof.wound_factor
+            };
             let thumb_soft = if p.pick_direction == PickDirection::Thumb {
-                if is_classical_nylon { 0.22 } else { 0.45 }
+                if is_classical_nylon { 0.35 } else { 0.45 }
             } else {
                 1.0
             };
             let finger_quiet = if is_classical_nylon {
-                1.0 - 0.85 * finger_amt
+                1.0 - 0.52 * finger_amt
             } else {
                 1.0 - 0.65 * finger_amt
             };
             let pick_noise_scale = finger_quiet * thumb_soft * p.pick_noise * exc_prof.pick_noise_gain;
             let harm_touch = if p.articulation == Articulation::Harmonic { 0.04 * vel } else { 0.0 };
             self.exc_noise_gain =
-                pick_noise_scale * wound_boost * (0.28 + 0.72 * eff_hardness) * vel_bright * 1.50 + harm_touch;
-            self.exc_noise_samples = ((self.sample_rate * (0.0015 + 0.0019 * eff_vel)) as u32).clamp(18, 200);
+                pick_noise_scale * wound_boost * (0.28 + 0.72 * eff_hardness) * vel_bright * 1.45 + harm_touch;
+            self.exc_noise_samples = ((self.sample_rate * (0.0014 + 0.0018 * eff_vel)) as u32).clamp(18, 200);
             self.exc_noise_total = self.exc_noise_samples.max(1);
 
-            // Tactile fingernail / pick-edge release glint (band-limited, softened at high frets, p-i-m-a varied)
+            // Tactile fingernail / pick-edge release glint (exact clean v0.1.1 on nylon; p-i-m-a varied on steel)
             let contact_amt = 0.32 + 0.68 * finger_amt;
             let nail_micro = 1.0 + finger_cycle * 0.16 * finger_amt + angle_var * 0.08;
-            let nylon_nail_scale = if is_classical_nylon { 0.45 } else { 1.0 };
             self.exc_nail_gain = contact_amt
                 * exc_prof.nail_transient_gain
-                * nylon_nail_scale
                 * vel_bright
                 * fret_warmth
                 * fret_warmth
                 * nail_micro
                 * (0.68 + 0.32 * (1.0 - str_prof.wound_factor));
-            self.exc_nail_freq_scale = clamp(exc_prof.finger_lpf_hz / 2800.0, 0.52, 1.05);
+            self.exc_nail_freq_scale = clamp(exc_prof.finger_lpf_hz / 2800.0, 0.58, 1.05);
             let nail_dur_sec = (0.00078 + 0.00028 * str_prof.wound_factor) / self.exc_nail_freq_scale;
             self.exc_nail_samples = ((self.sample_rate * nail_dur_sec) as u32).clamp(14, 96);
             self.exc_nail_total = self.exc_nail_samples.max(1);
             self.exc_nail_lp_state = 0.0;
             self.comb_flush_samples = 0;
 
-            // Palm mute: tight woody pitched chug; steel pick: bridge knock; soft finger/nylon: gentle bridge touch
+            // Palm mute: tight woody pitched chug; normal pluck: smooth bridge knock
             if p.articulation == Articulation::PalmMute {
                 self.pending_body_tap += 0.068 * vel_gain * (0.65 + 0.35 * str_prof.wound_factor);
             } else {
-                let tap_soft = 1.0 - 0.65 * finger_amt;
-                self.pending_body_tap += 0.030 * vel_gain * tap_soft * (0.55 + 0.45 * vel_bright);
+                self.pending_body_tap += 0.032 * vel_gain * (0.55 + 0.45 * vel_bright);
             }
 
             // Subtle, tasteful finger-shift squeak on steel chord/position shifts (>= 3 frets) on wound strings

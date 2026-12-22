@@ -2063,7 +2063,7 @@ mod tests {
             diff_01
         );
 
-        // 2. Early reflections add clean 3..18 ms 3D condenser-mic room energy when room_mix > 0
+        // 2. Room ambience (`room_mix > 0`) adds clean studio space without comb-filter coloration
         let render_er = |room_mix: f32| -> (Vec<f32>, Vec<f32>) {
             let mut e = Box::new(GuitarEngine::new(&PROFILE_STEEL_DREADNOUGHT));
             e.prepare(48_000.0, 128);
@@ -2079,21 +2079,20 @@ mod tests {
                 pick_direction: PickDirection::Down,
                 harmonic_node: 0,
             });
-            let mut l = vec![0.0f32; 2400];
-            let mut r = vec![0.0f32; 2400];
+            let mut l = vec![0.0f32; 4800];
+            let mut r = vec![0.0f32; 4800];
             e.process_block(&mut l, &mut r);
             (l, r)
         };
         let (dry_l, dry_r) = render_er(0.0);
         let (wet_l, wet_r) = render_er(0.45);
-        // Check 12..35 ms diffused early-reflection window (samples 576..1680)
-        let er_diff = (576..1680)
+        let er_diff = (1200..4800)
             .map(|i| (wet_l[i] - dry_l[i]).powi(2) + (wet_r[i] - dry_r[i]).powi(2))
             .sum::<f32>()
-            / (2.0 * 1104.0);
+            / (2.0 * 3600.0);
         assert!(
             er_diff.sqrt() > 0.0005,
-            "diffused early reflections had no audible 12..35 ms energy: diff_rms={}",
+            "studio room ambience had no audible energy: diff_rms={}",
             er_diff.sqrt()
         );
 

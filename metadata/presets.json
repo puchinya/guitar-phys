@@ -439,7 +439,7 @@
           "pick_pulse_ms_hard": 1.15,
           "pick_lpf_hz_soft": 1350.0,
           "pick_lpf_hz_hard": 4600.0,
-          "pick_noise_gain": 0.025,
+          "pick_noise_gain": 0.04,
           "finger_pulse_ms": 3.1,
           "finger_lpf_hz": 1950.0,
           "nail_transient_gain": 0.07,
