@@ -512,25 +512,25 @@ pub fn render_gozen0jino_page(guitardsl_path: &Path, out_dir: &Path, strum_param
                     prev_mel_fret = fret;
                     prev_mel_string = string_num;
 
-                    // Expressive acoustic phrasing contour: musical arch across the bar, melodic climax lift,
-                    // tender off-beat breathing, and laid-back singing lead rubato (+6 ms pocket)
-                    let pitch_lift = ((midi - 66) as f32 * 0.004).clamp(-0.04, 0.035);
-                    let phrase_arch = (std::f32::consts::PI * ((m_beat + 0.35) / 4.2).clamp(0.0, 1.0)).sin();
+                    // Expressive acoustic phrasing contour: dynamic breathing arch across bar, tender off-beat 8ths,
+                    // lyrical held-note lift, and laid-back singing lead rubato pocket
+                    let pitch_lift = ((midi - 66) as f32 * 0.005).clamp(-0.05, 0.045);
+                    let phrase_arch = (std::f32::consts::PI * ((m_beat + 0.30) / 4.2).clamp(0.0, 1.0)).sin();
                     let beat_accent = if (m_beat - m_beat.round()).abs() < 0.05 {
-                        1.03
+                        1.06
                     } else {
-                        0.92
+                        0.87
                     };
-                    let climax_boost = if mn.beats >= 0.95 { 1.03 } else { 1.0 };
-                    let mel_vel = ((dyn_vel * 0.80 + 0.05 + pitch_lift + phrase_arch * 0.045)
+                    let climax_boost = if mn.beats >= 0.95 { 1.06 } else { 1.0 };
+                    let mel_vel = ((dyn_vel * 0.80 + 0.03 + pitch_lift + phrase_arch * 0.075)
                         * beat_accent
                         * climax_boost
-                        * (1.0 + rng.next_bipolar() * 0.045))
-                        .clamp(0.40, 0.84);
+                        * (1.0 + rng.next_bipolar() * 0.065))
+                        .clamp(0.36, 0.85);
 
-                    // Organic singing lead timing pocket (slightly laid-back on held notes, breathing on 8ths)
-                    let pocket_sec = if mn.beats >= 0.95 { 0.008 } else { 0.004 };
-                    let jitter = pocket_sec + rng.next_bipolar() * 0.0055;
+                    // Organic singing lead timing pocket (slightly laid-back on held notes, lyrical breathing on 8ths)
+                    let pocket_sec = if mn.beats >= 0.95 { 0.010 } else { 0.005 };
+                    let jitter = pocket_sec + rng.next_bipolar() * 0.0075;
                     let dir = if mel_pick_alt {
                         PickDirection::Up
                     } else {
@@ -600,16 +600,16 @@ pub fn render_gozen0jino_page(guitardsl_path: &Path, out_dir: &Path, strum_param
                         dir,
                     );
 
-                    // Add gentle acoustic vibrato on held quarter/half melody notes
-                    if mn.beats >= 0.95 && dur_sec >= 0.36 {
-                        let vib_start = note_t + 0.13;
-                        let vib_end = note_t + dur_sec * 0.85;
+                    // Add gentle expressive acoustic vibrato on held quarter/dotted/half melody notes
+                    if mn.beats >= 0.75 && dur_sec >= 0.32 {
+                        let vib_start = note_t + 0.11;
+                        let vib_end = note_t + dur_sec * 0.88;
                         if vib_end > vib_start + 0.04 {
                             lead_tl.push_sec(
                                 vib_start,
                                 GuitarEvent::Vibrato {
                                     event_id: id,
-                                    depth_norm: 0.42,
+                                    depth_norm: if mn.beats >= 1.4 { 0.55 } else { 0.44 },
                                 },
                             );
                             lead_tl.push_sec(
@@ -631,55 +631,77 @@ pub fn render_gozen0jino_page(guitardsl_path: &Path, out_dir: &Path, strum_param
 
     let total_sec = t + extra_tail_sec;
 
-    // Render Guitar 1: Rhythm Steel Dreadnought (warm studio-miked spruce/mahogany strumming)
+    // Render Guitar 1: Rhythm Steel Dreadnought (wide warm soundhole-focused studio strumming)
     let (rhy_l, rhy_r) = rhythm_tl.render(
         &PROFILE_STEEL_DREADNOUGHT,
         |eng: &mut GuitarEngine| {
             eng.set_plain_parameter(GuitarParamId::PickPosition, 0.24);
             eng.set_plain_parameter(GuitarParamId::PickHardness, 0.48);
-            eng.set_plain_parameter(GuitarParamId::PickNoise, 0.14);
-            eng.set_plain_parameter(GuitarParamId::SqueakLevel, 0.08);
+            eng.set_plain_parameter(GuitarParamId::PickNoise, 0.18);
+            eng.set_plain_parameter(GuitarParamId::SqueakLevel, 0.15);
             eng.set_plain_parameter(GuitarParamId::SympatheticLevel, 0.40);
             eng.set_plain_parameter(GuitarParamId::BodyAirResonance, 0.70);
-            eng.set_plain_parameter(GuitarParamId::BodyBrightness, 0.56);
-            eng.set_plain_parameter(GuitarParamId::StereoWidth, 0.56);
+            eng.set_plain_parameter(GuitarParamId::BodyBrightness, 0.54);
+            eng.set_plain_parameter(GuitarParamId::MicBlend, 0.42);
+            eng.set_plain_parameter(GuitarParamId::StereoWidth, 0.68);
+            eng.set_plain_parameter(GuitarParamId::RoomMix, 0.38);
         },
         total_sec,
     );
 
-    // Render Guitar 2: Lead Steel Fingerstyle OM (unmistakable warm plucked steel-string acoustic lead)
+    // Render Guitar 2: Lead Steel Fingerstyle OM (focused 12F-miked warm singing acoustic lead)
     let (lead_l, lead_r) = lead_tl.render(
         &PROFILE_STEEL_FINGERSTYLE,
         |eng: &mut GuitarEngine| {
             eng.set_plain_parameter(GuitarParamId::FingerMix, 0.48);
             eng.set_plain_parameter(GuitarParamId::PickPosition, 0.23);
             eng.set_plain_parameter(GuitarParamId::PickHardness, 0.46);
-            eng.set_plain_parameter(GuitarParamId::PickNoise, 0.10);
+            eng.set_plain_parameter(GuitarParamId::PickNoise, 0.12);
             eng.set_plain_parameter(GuitarParamId::FretBuzz, 0.04);
-            eng.set_plain_parameter(GuitarParamId::SqueakLevel, 0.06);
+            eng.set_plain_parameter(GuitarParamId::SqueakLevel, 0.10);
             eng.set_plain_parameter(GuitarParamId::SympatheticLevel, 0.14);
             eng.set_plain_parameter(GuitarParamId::BodyAirResonance, 0.72);
-            eng.set_plain_parameter(GuitarParamId::BodyBrightness, 0.56);
+            eng.set_plain_parameter(GuitarParamId::BodyBrightness, 0.58);
+            eng.set_plain_parameter(GuitarParamId::MicBlend, 0.66);
             eng.set_plain_parameter(GuitarParamId::VibratoRate, 5.1);
-            eng.set_plain_parameter(GuitarParamId::VibratoDepth, 15.0);
-            eng.set_plain_parameter(GuitarParamId::StereoWidth, 0.52);
+            eng.set_plain_parameter(GuitarParamId::VibratoDepth, 16.0);
+            eng.set_plain_parameter(GuitarParamId::StereoWidth, 0.44);
+            eng.set_plain_parameter(GuitarParamId::RoomMix, 0.42);
         },
         total_sec,
     );
 
     // Studio acoustic guitar duo stereo mix:
-    // Rhythm guitar subtly panned left (-20%), Lead melody guitar subtly panned right (+18%)
-    // Preserve full natural dynamic range (p -> ff) with clean headroom (-1.2 dBFS ceiling).
+    // Carve a gentle -2.5 dB @ 2.2 kHz (Q=1.1) presence pocket on the rhythm bed so the lead guitar
+    // sits effortlessly inside the same wooden studio room with natural stereo separation.
     let n = rhy_l.len().min(lead_l.len());
     let mut mix_l = vec![0.0f32; n];
     let mut mix_r = vec![0.0f32; n];
     let mut peak = 0.0f32;
 
+    let w0 = 2.0 * std::f32::consts::PI * 2200.0 / SAMPLE_RATE;
+    let a_lin = 10.0f32.powf(-2.5 / 40.0);
+    let alpha = w0.sin() / (2.0 * 1.1);
+    let b0 = (1.0 + alpha * a_lin) / (1.0 + alpha / a_lin);
+    let b1 = (-2.0 * w0.cos()) / (1.0 + alpha / a_lin);
+    let b2 = (1.0 - alpha * a_lin) / (1.0 + alpha / a_lin);
+    let a1 = (-2.0 * w0.cos()) / (1.0 + alpha / a_lin);
+    let a2 = (1.0 - alpha / a_lin) / (1.0 + alpha / a_lin);
+    let (mut lx1, mut lx2, mut ly1, mut ly2) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
+    let (mut rx1, mut rx2, mut ry1, mut ry2) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
+
     for i in 0..n {
-        let rl = rhy_l[i] * 0.86;
-        let rr = rhy_r[i] * 0.72;
-        let ll = lead_l[i] * 0.80;
-        let lr = lead_r[i] * 0.96;
+        let xl = rhy_l[i];
+        let fl = b0 * xl + b1 * lx1 + b2 * lx2 - a1 * ly1 - a2 * ly2;
+        lx2 = lx1; lx1 = xl; ly2 = ly1; ly1 = fl;
+        let xr = rhy_r[i];
+        let fr = b0 * xr + b1 * rx1 + b2 * rx2 - a1 * ry1 - a2 * ry2;
+        rx2 = rx1; rx1 = xr; ry2 = ry1; ry1 = fr;
+
+        let rl = fl * 0.88;
+        let rr = fr * 0.70;
+        let ll = lead_l[i] * 0.84;
+        let lr = lead_r[i] * 1.04;
         let l = rl + ll;
         let r = rr + lr;
         mix_l[i] = l;

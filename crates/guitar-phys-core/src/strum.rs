@@ -162,7 +162,8 @@ pub fn plan_strum(params: &StrumParams, stroke: &StrumStroke, rng: &mut Rng) -> 
 
     // Determine max strings hit:
     // - Palm mute focuses on bass 3-4 strings
-    // - Upstrokes target top `strum_up_strings` treble strings (hard accents may graze +1 string)
+    // - Upstrokes target top `strum_up_strings` treble strings (hard accents may graze +1 string,
+    //   while light off-beat upstrokes may organically skim 1 fewer string when humanized)
     let max_strings = if stroke.articulation == Articulation::PalmMute {
         4
     } else if !stroke.down && !stroke.is_arp && stroke.articulation != Articulation::Brush {
@@ -171,7 +172,17 @@ pub fn plan_strum(params: &StrumParams, stroke: &StrumStroke, rng: &mut Rng) -> 
         } else {
             0
         };
-        (up_strings + extra).min(6)
+        let skim = if stroke.articulation == Articulation::Normal
+            && eff_vel < 0.68
+            && humanize > 0.25
+            && up_strings >= 4
+            && 0.5 * (rng.next_bipolar() + 1.0) < 0.45 * humanize
+        {
+            1
+        } else {
+            0
+        };
+        (up_strings + extra).saturating_sub(skim).clamp(2, 6)
     } else {
         6
     };

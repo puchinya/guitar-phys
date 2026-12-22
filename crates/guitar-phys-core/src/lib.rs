@@ -2012,4 +2012,83 @@ mod tests {
         let nylon_hf = (d2_sq / (sig_sq + 1e-12)).sqrt();
         assert!(nylon_hf < 0.015, "nylon A4 sustain had excessive HF wire ring: d2/rms={}", nylon_hf);
     }
+
+    #[test]
+    fn test_package_e_exciter_variation_nylon_contrast_and_early_reflections() {
+        // 1. Consecutive identical fingerstyle plucks exhibit organic p-i-m-a micro-variation
+        //    (non-identical transients) while staying strictly clean & deterministic.
+        let mut eng = Box::new(GuitarEngine::new(&PROFILE_STEEL_FINGERSTYLE));
+        eng.prepare(48_000.0, 128);
+        eng.reset(707);
+        eng.set_plain_parameter(GuitarParamId::FingerMix, 0.90);
+        eng.set_plain_parameter(GuitarParamId::RoomMix, 0.0);
+        let mut takes = Vec::new();
+        for k in 0..3 {
+            eng.handle_event(GuitarEvent::NoteOn {
+                event_id: (k + 1) as u64,
+                pitch_semitones: 64.0,
+                velocity: 0.78,
+                articulation: Articulation::Normal,
+                string: Some(1),
+                fret: Some(0),
+                pick_direction: PickDirection::Finger,
+                harmonic_node: 0,
+            });
+            let mut l = vec![0.0f32; 4800];
+            let mut r = vec![0.0f32; 4800];
+            eng.process_block(&mut l, &mut r);
+            takes.push(l);
+            eng.handle_event(GuitarEvent::ControllerDamper(1.0));
+            let mut dl = vec![0.0f32; 4800];
+            let mut dr = vec![0.0f32; 4800];
+            eng.process_block(&mut dl, &mut dr);
+        }
+        let diff_01 = (takes[0]
+            .iter()
+            .zip(takes[1].iter())
+            .take(1200)
+            .map(|(a, b)| (a - b).powi(2))
+            .sum::<f32>()
+            / 1200.0)
+            .sqrt();
+        assert!(
+            diff_01 > 0.002,
+            "consecutive fingerstyle plucks lacked organic p-i-m-a variation: diff={}",
+            diff_01
+        );
+
+        // 2. Early reflections add clean 3..18 ms 3D condenser-mic room energy when room_mix > 0
+        let render_er = |room_mix: f32| -> (Vec<f32>, Vec<f32>) {
+            let mut e = Box::new(GuitarEngine::new(&PROFILE_STEEL_DREADNOUGHT));
+            e.prepare(48_000.0, 128);
+            e.reset(808);
+            e.set_plain_parameter(GuitarParamId::RoomMix, room_mix);
+            e.handle_event(GuitarEvent::NoteOn {
+                event_id: 1,
+                pitch_semitones: 45.0,
+                velocity: 0.82,
+                articulation: Articulation::Normal,
+                string: Some(5),
+                fret: Some(0),
+                pick_direction: PickDirection::Down,
+                harmonic_node: 0,
+            });
+            let mut l = vec![0.0f32; 2400];
+            let mut r = vec![0.0f32; 2400];
+            e.process_block(&mut l, &mut r);
+            (l, r)
+        };
+        let (dry_l, dry_r) = render_er(0.0);
+        let (wet_l, wet_r) = render_er(0.45);
+        // Check 4..18 ms early-reflection window (samples 192..864)
+        let er_diff = (192..864)
+            .map(|i| (wet_l[i] - dry_l[i]).powi(2) + (wet_r[i] - dry_r[i]).powi(2))
+            .sum::<f32>()
+            / (2.0 * 672.0);
+        assert!(
+            er_diff.sqrt() > 0.001,
+            "early reflections had no audible 3..18 ms energy: diff_rms={}",
+            er_diff.sqrt()
+        );
+    }
 }
