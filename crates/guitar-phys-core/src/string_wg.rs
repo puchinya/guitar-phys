@@ -226,6 +226,7 @@ pub struct PhysicalString {
 
     // String squeak (wound string finger slide noise) bandpass state
     squeak_env: f32,
+    squeak_smooth: f32,
     squeak_bp_y1: f32,
     squeak_bp_y2: f32,
     squeak_bp_x1: f32,
@@ -344,6 +345,7 @@ impl PhysicalString {
             buzz_att: 0.0535,
             buzz_rel: 0.00587,
             squeak_env: 0.0,
+            squeak_smooth: 0.0,
             squeak_bp_y1: 0.0,
             squeak_bp_y2: 0.0,
             squeak_bp_x1: 0.0,
@@ -435,6 +437,7 @@ impl PhysicalString {
         self.buzz_bp_y1 = 0.0;
         self.buzz_bp_y2 = 0.0;
         self.squeak_env = 0.0;
+        self.squeak_smooth = 0.0;
         self.squeak_bp_y1 = 0.0;
         self.squeak_bp_y2 = 0.0;
         self.squeak_bp_x1 = 0.0;
@@ -889,11 +892,11 @@ impl PhysicalString {
             self.exc_amp_x = vel_gain * x_ratio * 0.96;
             self.exc_lpf_a = one_pole_coeff(lpf_hz, self.sample_rate);
 
-            // Tactile pick-on-winding micro-scrape (stronger on steel pick, exact clean v0.1.1 quiet on nylon!)
+            // Tactile pick-on-winding micro-scrape (balanced clean warmth without harsh HF scrape spikes)
             let wound_boost = if is_classical_nylon {
                 0.78 + 0.65 * str_prof.wound_factor
             } else {
-                0.70 + 0.92 * str_prof.wound_factor
+                0.76 + 0.68 * str_prof.wound_factor
             };
             let thumb_soft = if p.pick_direction == PickDirection::Thumb {
                 if is_classical_nylon { 0.35 } else { 0.45 }
@@ -936,13 +939,13 @@ impl PhysicalString {
                 self.pending_body_tap += 0.032 * vel_gain * (0.55 + 0.45 * vel_bright);
             }
 
-            // Subtle, tasteful finger-shift squeak on steel chord/position shifts (>= 3 frets) on wound strings
+            // Subtle, tasteful finger-shift squeak only on large steel position shifts (>= 4 frets) on wound strings
             let fret_jump = (new_fret - prev_fret).abs();
-            if was_active && !is_classical_nylon && fret_jump >= 3 && str_prof.wound_factor > 0.65 {
+            if was_active && !is_classical_nylon && fret_jump >= 4 && str_prof.wound_factor > 0.65 {
                 self.squeak_env = clamp(
-                    self.squeak_env + str_prof.wound_factor * (0.032 + 0.014 * (fret_jump as f32).min(6.0)) * vel,
+                    self.squeak_env + str_prof.wound_factor * (0.018 + 0.008 * (fret_jump as f32).min(6.0)) * vel,
                     0.0,
-                    0.22,
+                    0.16,
                 );
             }
         }
@@ -961,12 +964,11 @@ impl PhysicalString {
             self.let_ring = true;
         } else if !self.let_ring {
             self.symp_muted = true;
-            // Subtle left-hand finger-lift / chord-change shift micro-noise on fretted wound strings
-            // (proportional to string energy and release speed; gated by `squeak_level` in process_sample).
-            if self.current_fret > 0 && self.string_index >= 2 && self.energy_env > 0.015 {
-                let wound_w = if self.string_index == 2 { 0.65 } else { 1.0 };
-                let lift_noise = clamp(self.energy_env * 1.2, 0.0, 0.35) * rvel * wound_w * 0.28;
-                self.squeak_env = clamp(self.squeak_env + lift_noise, 0.0, 0.28);
+            // Subtle left-hand finger-lift micro-whisper on brisk releases of fretted wound strings
+            if self.current_fret > 0 && self.string_index >= 2 && self.energy_env > 0.025 && rvel > 0.35 {
+                let wound_w = if self.string_index == 2 { 0.55 } else { 1.0 };
+                let lift_noise = clamp(self.energy_env * 0.9, 0.0, 0.20) * (rvel - 0.30) * wound_w * 0.14;
+                self.squeak_env = clamp(self.squeak_env + lift_noise, 0.0, 0.12);
             }
         }
     }
@@ -1540,9 +1542,11 @@ impl PhysicalString {
         self.energy_env = sanitize(self.energy_env + (self.energy_sq_lp - self.energy_env) * self.env_alpha);
         self.age_samples = self.age_samples.saturating_add(1);
 
-        // Subtle, natural broad-Q wound-string finger squeak (never whistles)
+        // Subtle, natural broad-Q wound-string finger squeak with C1-smooth ~3.8 ms attack ramp
+        // (eliminates sharp 1-sample bandpass onset "ji" bursts on chord changes & note releases!)
         let mut squeak_out = 0.0f32;
-        if self.squeak_env > 1e-4 && gp.squeak_level > 0.001 {
+        if (self.squeak_env > 1e-4 || self.squeak_smooth > 1e-4) && gp.squeak_level > 0.001 {
+            self.squeak_smooth = sanitize(self.squeak_smooth + (self.squeak_env - self.squeak_smooth) * self.hf_slew);
             let f_sq = clamp(
                 exc_prof.squeak_freq_hz * (0.86 + 0.03 * (self.string_index as f32)),
                 1400.0,
@@ -1552,7 +1556,7 @@ impl PhysicalString {
             let r_sq = clamp(exp_f32(-PI * f_sq / (q_soft * self.sample_rate)), 0.0, 0.990);
             let a1_sq = -2.0 * r_sq * cos_f32(TWO_PI * f_sq / self.sample_rate);
             let a2_sq = r_sq * r_sq;
-            let n = rng.next_bipolar() * self.squeak_env * gp.squeak_level * 0.032;
+            let n = rng.next_bipolar() * self.squeak_smooth * gp.squeak_level * 0.028;
             let y_sq = (1.0 - r_sq) * (n - self.squeak_bp_x2) - a1_sq * self.squeak_bp_y1 - a2_sq * self.squeak_bp_y2;
             self.squeak_bp_x2 = self.squeak_bp_x1;
             self.squeak_bp_x1 = n;
@@ -1560,6 +1564,8 @@ impl PhysicalString {
             self.squeak_bp_y1 = sanitize(y_sq);
             squeak_out = self.squeak_bp_y1;
             self.squeak_env *= self.squeak_decay;
+        } else {
+            self.squeak_smooth = 0.0;
         }
 
         // Auto-sleep when decayed below -110 dB (only clear once both string and fade tails are completely quiet)
@@ -1581,15 +1587,15 @@ impl PhysicalString {
             self.quiet_samples = 0;
         }
 
-        // Smooth, C1-continuous metallic fret-buzz excitation on truly hard vertical attacks:
-        // Calibrated so normal mf/f fingerstyle & classical playing stays 100% buzz-free (`clearance >= 0.90`
-        // at default fret_buzz <= 0.22), engaging only on hard ff slams or high `fret_buzz` (low-action) settings.
+        // Smooth, C1-continuous metallic fret-buzz excitation on truly hard vertical attacks / low-action setups:
+        // Calibrated so normal mf/f/ff strums at default fret_buzz <= 0.22 stay 100% buzz-free (no surprise "ji"
+        // bursts), engaging organically on low-action fret_buzz >= 0.40 or extreme slams!
         let mut buzz_out = 0.0f32;
         if gp.fret_buzz > 0.005 && !self.is_dead_or_brush {
             let clearance = clamp(
-                1.22 - gp.fret_buzz * 0.78 - str_prof.wound_factor * 0.06,
-                0.40,
-                1.24,
+                1.36 - gp.fret_buzz * 0.92 - str_prof.wound_factor * 0.06,
+                0.36,
+                1.38,
             );
             let excess = (-next_y) - clearance;
             let target_buzz = if excess > 0.0 {

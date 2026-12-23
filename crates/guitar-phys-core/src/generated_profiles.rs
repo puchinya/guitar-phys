@@ -82,7 +82,7 @@ pub const PROFILE_STEEL_DREADNOUGHT: GuitarProfile = GuitarProfile {
         pick_pulse_ms_hard: 0.5f32,
         pick_lpf_hz_soft: 1650.0f32,
         pick_lpf_hz_hard: 8800.0f32,
-        pick_noise_gain: 0.24f32,
+        pick_noise_gain: 0.2f32,
         finger_pulse_ms: 2.8f32,
         finger_lpf_hz: 2650.0f32,
         nail_transient_gain: 0.34f32,

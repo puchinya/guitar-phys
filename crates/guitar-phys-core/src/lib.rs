@@ -361,8 +361,8 @@ impl GuitarEngine {
         self.rms_alpha = 1.0 - exp_f32(-1.0 / (0.028 * sr).max(1.0));
         self.gain_att = 1.0 - exp_f32(-1.0 / (0.018 * sr).max(1.0));
         self.gain_rel = 1.0 - exp_f32(-1.0 / (0.220 * sr).max(1.0));
-        self.peak_att = 1.0 - exp_f32(-1.0 / (0.0004 * sr).max(1.0));
-        self.peak_rel = 1.0 - exp_f32(-1.0 / (0.160 * sr).max(1.0));
+        self.peak_att = 1.0 - exp_f32(-1.0 / (0.00012 * sr).max(1.0));
+        self.peak_rel = 1.0 - exp_f32(-1.0 / (0.180 * sr).max(1.0));
         for s in &mut self.strings {
             s.prepare(sr);
         }
@@ -739,11 +739,12 @@ impl GuitarEngine {
         let peak_rel = self.peak_rel;
         // RMS threshold = 0.11 (-19 dBFS RMS -> gentle musical optical glue on loud chords only)
         const RMS_THRESH_SQ: f32 = 0.11 * 0.11;
-        // Transparent peak-limiter knee (0.4 ms attack / 160 ms slow release -> zero cycle ripple / zero IM buzz!)
-        const PEAK_THRESH: f32 = 0.70;
+        // Transparent peak-limiter knee (instant peak capture + single-stage 0.12 ms smooth attack /
+        // 180 ms slow release -> zero transient soft_ceil clipping AND zero bass-cycle IM buzz!)
+        const PEAK_THRESH: f32 = 0.66;
         // Wide smooth C1-continuous emergency safety ceiling (never engages on normal or ff acoustic playing)
-        const SOFT_KNEE_T: f32 = 0.80;
-        const SOFT_KNEE_CEIL: f32 = 0.94;
+        const SOFT_KNEE_T: f32 = 0.82;
+        const SOFT_KNEE_CEIL: f32 = 0.96;
         const SOFT_KNEE_SPAN: f32 = SOFT_KNEE_CEIL - SOFT_KNEE_T;
 
         #[inline]
@@ -825,13 +826,16 @@ impl GuitarEngine {
             let ml = sanitize(dl * makeup);
             let mr = sanitize(dr * makeup);
 
-            // Transparent fast-attack (0.8 ms) / slow-release (160 ms) stereo peak leveler:
-            // Catches hot single-channel treble attacks before soft_ceil with ZERO bass-cycle ripple or overdrive crunch!
+            // Transparent peak-hold envelope + single-stage 0.12 ms attack / 180 ms slow-release leveler:
+            // Eliminates 2-stage attack lag so ff 6-string strum transients NEVER slam into soft_ceil!
             let inst_pk = abs_f32(ml).max(abs_f32(mr));
-            let p_rate = if inst_pk > self.peak_env { peak_att } else { peak_rel };
-            self.peak_env = sanitize(self.peak_env + (inst_pk - self.peak_env) * p_rate);
+            if inst_pk > self.peak_env {
+                self.peak_env = inst_pk;
+            } else {
+                self.peak_env = sanitize(self.peak_env + (inst_pk - self.peak_env) * peak_rel);
+            }
             let target_pk_g = if self.peak_env > PEAK_THRESH {
-                clamp(PEAK_THRESH / self.peak_env, 0.45, 1.0)
+                clamp(PEAK_THRESH / self.peak_env, 0.35, 1.0)
             } else {
                 1.0
             };
@@ -2148,6 +2152,60 @@ mod tests {
             bass_d2_ratio < 0.008,
             "nylon bass sustain had excessive HF buzz ratio: d2/rms={}",
             bass_d2_ratio
+        );
+
+        // 4. Hard ff 6-string steel dreadnought strum must stay strictly below soft_ceil saturation knee
+        //    (|x| <= 0.82) AND have zero accidental fret_buzz leak at default fret_buzz=0.22!
+        let render_ff_strum = |fb: f32| -> (Vec<f32>, Vec<f32>) {
+            let mut eng = Box::new(GuitarEngine::new(&PROFILE_STEEL_DREADNOUGHT));
+            eng.prepare(48_000.0, 128);
+            eng.reset(7070);
+            eng.set_plain_parameter(GuitarParamId::FretBuzz, fb);
+            eng.set_plain_parameter(GuitarParamId::PickNoise, 0.14);
+            eng.set_plain_parameter(GuitarParamId::SqueakLevel, 0.08);
+            let chord: [(u8, i32, f32); 6] = [
+                (6, 3, 43.0), (5, 2, 47.0), (4, 0, 50.0), (3, 0, 55.0), (2, 3, 62.0), (1, 3, 67.0),
+            ];
+            let tot = 24_000usize;
+            let mut l = vec![0.0f32; tot];
+            let mut r = vec![0.0f32; tot];
+            let mut pos = 0usize;
+            for (k, &(s, f, p)) in chord.iter().enumerate() {
+                let at = 480 + k * 210; // fast 22 ms 6-string rake
+                eng.process_block(&mut l[pos..at], &mut r[pos..at]);
+                pos = at;
+                eng.handle_event(GuitarEvent::NoteOn {
+                    event_id: (k + 1) as u64,
+                    pitch_semitones: p,
+                    velocity: 0.92,
+                    articulation: Articulation::Accent,
+                    string: Some(s),
+                    fret: Some(f),
+                    pick_direction: PickDirection::Down,
+                    harmonic_node: 0,
+                });
+            }
+            eng.process_block(&mut l[pos..tot], &mut r[pos..tot]);
+            (l, r)
+        };
+        let (s_def_l, s_def_r) = render_ff_strum(0.22);
+        let (s_z_l, s_z_r) = render_ff_strum(0.0);
+        let ff_pk = s_def_l.iter().chain(s_def_r.iter()).fold(0.0f32, |a, &b| a.max(b.abs()));
+        let over_knee = s_def_l.iter().chain(s_def_r.iter()).filter(|&&x| x.abs() > 0.82).count();
+        assert!(
+            ff_pk <= 0.82 && over_knee == 0,
+            "ff 6-string strum hit soft_ceil distortion knee: pk={:.4}, samples>0.82={}",
+            ff_pk,
+            over_knee
+        );
+        let steel_buzz_leak = s_def_l.iter().zip(s_z_l.iter())
+            .chain(s_def_r.iter().zip(s_z_r.iter()))
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            steel_buzz_leak < 1e-5,
+            "default steel strum (vel=0.92, fret_buzz=0.22) leaked accidental fret_buzz 'ji' burst: max_diff={}",
+            steel_buzz_leak
         );
     }
 }
