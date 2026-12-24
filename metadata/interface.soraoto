@@ -2,7 +2,7 @@ plugin interface GuitarPhys {
   abi: "1.0"
   id: "net.puchinya.soraotodsl.guitar-phys"
   name: "GuitarPhys"
-  version: "0.1.2"
+  version: "0.1.3"
   kind: instrument
   control_modulation_max_quantum: 64
 
