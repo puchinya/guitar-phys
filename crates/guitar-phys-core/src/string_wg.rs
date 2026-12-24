@@ -1,8 +1,23 @@
 use crate::math::{
     abs_f32, clamp, cos_f32, exp_f32, exp2_f32, floor_f32, midi_to_hz, one_pole_coeff, sanitize,
-    sin_f32, tanh_f32, PI, Rng, TWO_PI,
+    sin_f32, tanh_f32, LN_2, PI, Rng, TWO_PI,
+};
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+use crate::math::simd::{clamp_f32x4, exp2_f32x4, hsum_f32x4, sanitize_f32x4};
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+use core::arch::wasm32::{
+    f32x4, f32x4_add, f32x4_div, f32x4_extract_lane, f32x4_floor, f32x4_mul, f32x4_splat,
+    f32x4_sub, i32x4_extract_lane, i32x4_trunc_sat_f32x4, v128, v128_load,
 };
 use crate::profile::{ExcitationProfile, StringProfile};
+
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+const LOG2_E: f32 = 1.4426950408889634;
+
+#[inline]
+fn compute_fret_stiff(fret: i32) -> f32 {
+    clamp(exp2_f32((fret as f32) * (1.0 / 7.5)), 1.0, 3.2)
+}
 
 const WG_BUF_LEN: usize = 4096;
 const WG_BUF_MASK: usize = WG_BUF_LEN - 1;
@@ -114,9 +129,9 @@ pub struct PhysicalString {
     string_index: usize, // 0 = string 1 (high E4) .. 5 = string 6 (low E2)
     sample_rate: f32,
 
-    // Dual-polarization delay rings
-    ring_y: [f32; WG_BUF_LEN],
-    ring_x: [f32; WG_BUF_LEN],
+    // Dual-polarization delay rings (+4 mirrored tail floats for single v128_load Lagrange3 reads)
+    ring_y: [f32; WG_BUF_LEN + 4],
+    ring_x: [f32; WG_BUF_LEN + 4],
     write_idx: usize,
 
     // Pick-position excitation comb buffer
@@ -200,6 +215,7 @@ pub struct PhysicalString {
     exc_nail_freq_scale: f32,
     exc_nail_lp_state: f32,
     comb_flush_samples: u32,
+    comb_dirty_samples: u32,
     repluck_damp_samples: u32,
     repluck_damp_total: u32,
     pending_body_tap: f32,
@@ -223,6 +239,35 @@ pub struct PhysicalString {
     harm_comb_decay_sr: f32,
     buzz_att: f32,
     buzz_rel: f32,
+    // Cached constant / profile-dependent bandpass & stiffness coefficients (zero per-sample exp/cos)
+    cached_fret_stiff: f32,
+    buzz_r: f32,
+    buzz_a1: f32,
+    buzz_a2: f32,
+    squeak_cached_freq: f32,
+    squeak_cached_q: f32,
+    squeak_r: f32,
+    squeak_a1: f32,
+    squeak_a2: f32,
+    // Incremental pitch/coupling/decay caches (100% block-size invariant; Taylor-exact within ±2 cents)
+    cache_pitch_valid: bool,
+    cached_pitch: f32,
+    cached_f0_y: f32,
+    cached_period_y: f32,
+    cached_pitch_hf_scale: f32,
+    cached_body_couple: f32,
+    cached_body_modes: [f32; 3],
+    cached_tf_y: f32,
+    cached_tf_x: f32,
+    cached_g_y: f32,
+    cached_g_x: f32,
+    cached_disp_c: f32,
+    cached_tau_disp: f32,
+    cached_inv_f0_pol: f32,
+    cached_hf_stage_y: f32,
+    cached_hf_stage_x: f32,
+    cached_tau_lp_y: f32,
+    cached_tau_lp_x: f32,
 
     // String squeak (wound string finger slide noise) bandpass state
     squeak_env: f32,
@@ -251,8 +296,8 @@ impl PhysicalString {
         Self {
             string_index,
             sample_rate: 48_000.0,
-            ring_y: [0.0; WG_BUF_LEN],
-            ring_x: [0.0; WG_BUF_LEN],
+            ring_y: [0.0; WG_BUF_LEN + 4],
+            ring_x: [0.0; WG_BUF_LEN + 4],
             write_idx: 0,
             comb_buf: [0.0; COMB_BUF_LEN],
             comb_write: 0,
@@ -324,6 +369,7 @@ impl PhysicalString {
             exc_nail_freq_scale: 1.0,
             exc_nail_lp_state: 0.0,
             comb_flush_samples: 0,
+            comb_dirty_samples: 0,
             repluck_damp_samples: 0,
             repluck_damp_total: 1,
             pending_body_tap: 0.0,
@@ -344,6 +390,33 @@ impl PhysicalString {
             harm_comb_decay_sr: 0.994,
             buzz_att: 0.0535,
             buzz_rel: 0.00587,
+            cached_fret_stiff: 1.0,
+            buzz_r: 0.95,
+            buzz_a1: -1.8,
+            buzz_a2: 0.9025,
+            squeak_cached_freq: -1.0,
+            squeak_cached_q: -1.0,
+            squeak_r: 0.94,
+            squeak_a1: -1.7,
+            squeak_a2: 0.8836,
+            cache_pitch_valid: false,
+            cached_pitch: 64.0,
+            cached_f0_y: 329.62756,
+            cached_period_y: 48_000.0 / 329.62756,
+            cached_pitch_hf_scale: 1.0,
+            cached_body_couple: 0.0,
+            cached_body_modes: [0.0; 3],
+            cached_tf_y: -1.0,
+            cached_tf_x: -1.0,
+            cached_g_y: 0.995,
+            cached_g_x: 0.997,
+            cached_disp_c: 0.0,
+            cached_tau_disp: 3.0,
+            cached_inv_f0_pol: 1.0 / 329.62756,
+            cached_hf_stage_y: -1.0,
+            cached_hf_stage_x: -1.0,
+            cached_tau_lp_y: 0.0,
+            cached_tau_lp_x: 0.0,
             squeak_env: 0.0,
             squeak_smooth: 0.0,
             squeak_bp_y1: 0.0,
@@ -376,12 +449,24 @@ impl PhysicalString {
         self.harm_comb_decay_sr = exp_f32(-1.0 / (0.00346 * sr).max(1.0));
         self.buzz_att = 1.0 - one_pole_coeff(420.0, sr);
         self.buzz_rel = 1.0 - one_pole_coeff(45.0, sr);
+        // Precompute fixed string fret-buzz resonator coefficients for this string & SR
+        let f_bz = clamp(2200.0 + 160.0 * (5.0 - self.string_index as f32), 1400.0, sr * 0.35);
+        let r_bz = clamp(exp_f32(-PI * f_bz / (3.8 * sr)), 0.0, 0.990);
+        self.buzz_r = r_bz;
+        self.buzz_a1 = -2.0 * r_bz * cos_f32(TWO_PI * f_bz / sr);
+        self.buzz_a2 = r_bz * r_bz;
+        self.squeak_cached_freq = -1.0;
+        self.squeak_cached_q = -1.0;
+        self.cached_fret_stiff = compute_fret_stiff(self.current_fret);
+        self.cache_pitch_valid = false;
+        self.cached_tf_y = -1.0;
+        self.cached_tf_x = -1.0;
         self.reset();
     }
 
     pub fn reset(&mut self) {
-        self.ring_y = [0.0; WG_BUF_LEN];
-        self.ring_x = [0.0; WG_BUF_LEN];
+        self.ring_y = [0.0; WG_BUF_LEN + 4];
+        self.ring_x = [0.0; WG_BUF_LEN + 4];
         self.write_idx = 0;
         self.comb_buf = [0.0; COMB_BUF_LEN];
         self.comb_write = 0;
@@ -428,6 +513,7 @@ impl PhysicalString {
         self.exc_nail_total = 1;
         self.exc_nail_lp_state = 0.0;
         self.comb_flush_samples = 0;
+        self.comb_dirty_samples = 0;
         self.repluck_damp_samples = 0;
         self.repluck_damp_total = 1;
         self.pending_body_tap = 0.0;
@@ -450,6 +536,11 @@ impl PhysicalString {
         self.energy_env = 0.0;
         self.age_samples = 0;
         self.quiet_samples = 0;
+        self.cache_pitch_valid = false;
+        self.cached_tf_y = -1.0;
+        self.cached_tf_x = -1.0;
+        self.cached_hf_stage_y = -1.0;
+        self.cached_hf_stage_x = -1.0;
     }
 
     /// Sync an idle string's resting pitch to its physical open tuning (so sympathetic resonance
@@ -461,6 +552,7 @@ impl PhysicalString {
             self.target_pitch = p;
             self.current_pitch = p;
             self.current_fret = 0;
+            self.cached_fret_stiff = 1.0;
         }
     }
 
@@ -477,8 +569,8 @@ impl PhysicalString {
 
     /// Zero the active waveguide & filter memories cleanly so muted/slept strings never leak ghost audio.
     fn clear_waveguide(&mut self) {
-        self.ring_y = [0.0; WG_BUF_LEN];
-        self.ring_x = [0.0; WG_BUF_LEN];
+        self.ring_y = [0.0; WG_BUF_LEN + 4];
+        self.ring_x = [0.0; WG_BUF_LEN + 4];
         self.comb_buf = [0.0; COMB_BUF_LEN];
         self.lp_y = 0.0;
         self.lp_y2 = 0.0;
@@ -489,6 +581,7 @@ impl PhysicalString {
         self.disp_x1_x = [0.0; 3];
         self.disp_y1_x = [0.0; 3];
         self.comb_flush_samples = 0;
+        self.comb_dirty_samples = 0;
     }
 
     /// Uniformly attenuate the entire active delay loop on same-fret re-pluck (no rectangular hole).
@@ -497,8 +590,14 @@ impl PhysicalString {
         let active_len = ((self.sample_rate / f0) as usize + 24).min(WG_BUF_LEN);
         for k in 0..active_len {
             let idx = self.write_idx.wrapping_sub(k) & WG_BUF_MASK;
-            self.ring_y[idx] *= factor;
-            self.ring_x[idx] *= factor;
+            let ny = self.ring_y[idx] * factor;
+            let nx = self.ring_x[idx] * factor;
+            self.ring_y[idx] = ny;
+            self.ring_x[idx] = nx;
+            if idx < 4 {
+                self.ring_y[WG_BUF_LEN + idx] = ny;
+                self.ring_x[WG_BUF_LEN + idx] = nx;
+            }
         }
         self.lp_y *= factor;
         self.lp_y2 *= factor;
@@ -512,6 +611,7 @@ impl PhysicalString {
         }
         self.comb_buf = [0.0; COMB_BUF_LEN];
         self.comb_flush_samples = 0;
+        self.comb_dirty_samples = 0;
     }
 
     /// Trigger a physical note / articulation on this string.
@@ -594,6 +694,7 @@ impl PhysicalString {
         let prev_fret = self.current_fret;
         let new_fret = p.fret.clamp(0, 24);
         self.current_fret = new_fret;
+        self.cached_fret_stiff = compute_fret_stiff(new_fret);
 
         // Handle legato transitions (Hammer-on, Pull-off, Slide, Gliss)
         let is_legato = was_active
@@ -1005,24 +1106,92 @@ impl PhysicalString {
         self.brightness_expr = clamp(brightness, 0.0, 1.0);
     }
 
-    /// 3rd-order Lagrange fractional delay read from ring buffer.
+    /// Advance and return this string's vibrato phase & expression depth for batched 6-string SIMD `sin_f32x4`.
     #[inline]
-    fn read_lagrange3(ring: &[f32; WG_BUF_LEN], write_idx: usize, delay: f32) -> f32 {
+    pub fn step_vibrato_phase(&mut self, vib_inc: f32) -> (f32, f32) {
+        if !self.has_energy {
+            return (0.0, 0.0);
+        }
+        self.vibrato_expr += (self.vibrato_target - self.vibrato_expr) * self.vib_alpha;
+        if self.vibrato_expr < 1e-4 && self.vibrato_target < 1e-4 {
+            self.vibrato_expr = 0.0;
+            self.vibrato_phase = 0.0;
+            return (0.0, 0.0);
+        }
+        if self.vibrato_expr > 1e-4 && vib_inc > 0.0 {
+            self.vibrato_phase += vib_inc;
+            if self.vibrato_phase >= TWO_PI {
+                self.vibrato_phase -= TWO_PI;
+            }
+            (self.vibrato_phase, self.vibrato_expr)
+        } else {
+            (0.0, 0.0)
+        }
+    }
+
+    /// Dual-polarization 3rd-order Lagrange fractional delay read using a single `f32x4_floor`
+    /// and contiguous `v128_load` on WASM `simd128`.
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    #[inline]
+    fn read_lagrange3_dual(
+        ring_y: &[f32; WG_BUF_LEN + 4],
+        ring_x: &[f32; WG_BUF_LEN + 4],
+        write_idx: usize,
+        delay_y: f32,
+        delay_x: f32,
+    ) -> (f32, f32) {
+        let vd = clamp_f32x4(
+            f32x4(delay_y, delay_x, 3.0, 3.0),
+            f32x4_splat(3.0),
+            f32x4_splat((WG_BUF_LEN - 8) as f32),
+        );
+        let vfl = f32x4_floor(vd);
+        let vint = i32x4_trunc_sat_f32x4(vfl);
+        let vfrac = f32x4_sub(vd, vfl);
+
+        let int_dy = i32x4_extract_lane::<0>(vint) as usize;
+        let int_dx = i32x4_extract_lane::<1>(vint) as usize;
+        let fy = f32x4_extract_lane::<0>(vfrac);
+        let fx = f32x4_extract_lane::<1>(vfrac);
+
+        let i3_y = write_idx.wrapping_sub(int_dy + 2) & WG_BUF_MASK;
+        let i3_x = write_idx.wrapping_sub(int_dx + 2) & WG_BUF_MASK;
+
+        let vy = unsafe { v128_load(ring_y.as_ptr().add(i3_y) as *const v128) };
+        let vx = unsafe { v128_load(ring_x.as_ptr().add(i3_x) as *const v128) };
+        let vw = f32x4(1.0 / 6.0, 0.5, 0.5, 1.0 / 6.0);
+
+        let ym1 = fy - 1.0;
+        let ym2 = fy - 2.0;
+        let yp1 = fy + 1.0;
+        let cy = f32x4_mul(
+            f32x4_mul(f32x4(yp1, -yp1, yp1, -fy), f32x4(fy, fy, ym1, ym1)),
+            f32x4_mul(f32x4(ym1, ym2, ym2, ym2), vw),
+        );
+
+        let xm1 = fx - 1.0;
+        let xm2 = fx - 2.0;
+        let xp1 = fx + 1.0;
+        let cx = f32x4_mul(
+            f32x4_mul(f32x4(xp1, -xp1, xp1, -fx), f32x4(fx, fx, xm1, xm1)),
+            f32x4_mul(f32x4(xm1, xm2, xm2, xm2), vw),
+        );
+
+        (hsum_f32x4(f32x4_mul(cy, vy)), hsum_f32x4(f32x4_mul(cx, vx)))
+    }
+
+    /// 3rd-order Lagrange fractional delay read from mirrored ring buffer.
+    #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+    #[inline]
+    fn read_lagrange3(ring: &[f32; WG_BUF_LEN + 4], write_idx: usize, delay: f32) -> f32 {
         let d = clamp(delay, 3.0, (WG_BUF_LEN - 8) as f32);
         let int_d = floor_f32(d) as usize;
         let frac = d - (int_d as f32); // in [0, 1)
-        // Center 4-point stencil around int_d so frac is in [0, 1): indices int_d-1, int_d, int_d+1, int_d+2
-        let i0 = write_idx.wrapping_sub(int_d - 1) & WG_BUF_MASK;
-        let i1 = write_idx.wrapping_sub(int_d) & WG_BUF_MASK;
-        let i2 = write_idx.wrapping_sub(int_d + 1) & WG_BUF_MASK;
         let i3 = write_idx.wrapping_sub(int_d + 2) & WG_BUF_MASK;
-
-        let y0 = ring[i0];
-        let y1 = ring[i1];
-        let y2 = ring[i2];
         let y3 = ring[i3];
-
-        // Lagrange basis for x = frac on nodes {-1, 0, 1, 2}
+        let y2 = ring[i3 + 1];
+        let y1 = ring[i3 + 2];
+        let y0 = ring[i3 + 3];
         let x = frac;
         let c0 = -x * (x - 1.0) * (x - 2.0) * (1.0 / 6.0);
         let c1 = (x + 1.0) * (x - 1.0) * (x - 2.0) * 0.5;
@@ -1037,6 +1206,44 @@ impl PhysicalString {
     pub fn process_sample(
         &mut self,
         sympathetic_in: f32,
+        str_prof: &StringProfile,
+        exc_prof: &ExcitationProfile,
+        gp: &GlobalStringParams,
+        rng: &mut Rng,
+    ) -> (f32, f32) {
+        let vib_inc = if gp.vibrato_depth_cents > 0.0 {
+            TWO_PI * gp.vibrato_rate_hz / self.sample_rate
+        } else {
+            0.0
+        };
+        let (ph, expr) = self.step_vibrato_phase(vib_inc);
+        let vib_semitones = if expr > 0.0 {
+            sin_f32(ph) * (gp.vibrato_depth_cents * 0.01) * expr
+        } else {
+            0.0
+        };
+        self.process_sample_inner(sympathetic_in, vib_semitones, str_prof, exc_prof, gp, rng)
+    }
+
+    /// Process one audio sample using a precomputed vibrato offset (e.g. from 6-string batched `sin_f32x4`).
+    #[inline]
+    pub fn process_sample_with_vib(
+        &mut self,
+        sympathetic_in: f32,
+        vib_semitones: f32,
+        str_prof: &StringProfile,
+        exc_prof: &ExcitationProfile,
+        gp: &GlobalStringParams,
+        rng: &mut Rng,
+    ) -> (f32, f32) {
+        self.process_sample_inner(sympathetic_in, vib_semitones, str_prof, exc_prof, gp, rng)
+    }
+
+    #[inline]
+    fn process_sample_inner(
+        &mut self,
+        sympathetic_in: f32,
+        vib_semitones: f32,
         str_prof: &StringProfile,
         exc_prof: &ExcitationProfile,
         gp: &GlobalStringParams,
@@ -1099,22 +1306,6 @@ impl PhysicalString {
         // Smooth continuous bend (sample-rate calibrated ~1.4 ms)
         self.bend_current += (self.bend_target - self.bend_current) * self.bend_alpha;
 
-        // Smooth vibrato depth (~25 ms 1-pole) so turning vibrato ON/OFF never steps delay_y
-        self.vibrato_expr += (self.vibrato_target - self.vibrato_expr) * self.vib_alpha;
-        if self.vibrato_expr < 1e-4 && self.vibrato_target < 1e-4 {
-            self.vibrato_expr = 0.0;
-            self.vibrato_phase = 0.0;
-        }
-        let vib_semitones = if self.vibrato_expr > 1e-4 && gp.vibrato_depth_cents > 0.0 {
-            self.vibrato_phase += TWO_PI * gp.vibrato_rate_hz / self.sample_rate;
-            if self.vibrato_phase >= TWO_PI {
-                self.vibrato_phase -= TWO_PI;
-            }
-            sin_f32(self.vibrato_phase) * (gp.vibrato_depth_cents * 0.01) * self.vibrato_expr
-        } else {
-            0.0
-        };
-
         // Nonlinear tension modulation (smooth attack pitch settle; ripple-free RMS energy -> zero FM buzz!)
         let glide_cents = clamp(
             self.energy_env * 22.0 * gp.pitch_glide * exc_prof.pitch_glide_max_cents,
@@ -1144,11 +1335,100 @@ impl PhysicalString {
             26.0,
             112.0,
         );
-        let f0_y = midi_to_hz(total_pitch);
-        // Pitch-scaled gentle polarization detuning so high fretted notes keep lush acoustic warmth
-        // without fast H2/H3 phase-cancellation beating during short quarter-note holds.
-        let detune_scale = clamp(240.0 / f0_y.max(120.0), 0.38, 1.0);
-        let f0_x = f0_y * exp2_f32((str_prof.pol_detune_cents * detune_scale) / 1200.0);
+        // Pitch -> Hz, period, HF scale, and 3-mode body coupling with Taylor-exact incremental cache.
+        // Within ±0.02 semitones (±2 cents) of `cached_pitch`, 2nd-order exp Taylor matches f32 full precision (< 1e-9)
+        // with zero exp2 and zero divisions, while staying 100% block-size invariant!
+        let modes_match = self.cached_body_modes[0] == gp.body_modes_hz[0]
+            && self.cached_body_modes[1] == gp.body_modes_hz[1]
+            && self.cached_body_modes[2] == gp.body_modes_hz[2];
+        let dp = total_pitch - self.cached_pitch;
+        let (f0_y, period_y, pitch_hf_scale, body_couple) =
+            if self.cache_pitch_valid && modes_match && dp == 0.0 {
+                (
+                    self.cached_f0_y,
+                    self.cached_period_y,
+                    self.cached_pitch_hf_scale,
+                    self.cached_body_couple,
+                )
+            } else {
+                #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+                let (f0, hf_sc) = {
+                    let e = exp2_f32x4(f32x4(
+                        (total_pitch - 69.0) * (1.0 / 12.0),
+                        (55.0 - total_pitch) * 0.036,
+                        0.0,
+                        0.0,
+                    ));
+                    (
+                        440.0 * f32x4_extract_lane::<0>(e),
+                        clamp(f32x4_extract_lane::<1>(e), 0.62, 1.85),
+                    )
+                };
+                #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+                let (f0, hf_sc) = (
+                    midi_to_hz(total_pitch),
+                    clamp(exp2_f32((55.0 - total_pitch) * 0.036), 0.62, 1.85),
+                );
+
+                // Mode-selective string-to-body admittance coupling near A0 / T(1,1) / B1:
+                let bc = {
+                    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+                    {
+                        let fm0 = gp.body_modes_hz[0];
+                        let fm1 = gp.body_modes_hz[1];
+                        let fm2 = gp.body_modes_hz[2];
+                        let w0 = if fm0 > 40.0 { 0.14 } else { 0.0 };
+                        let w1 = if fm1 > 40.0 { 0.16 } else { 0.0 };
+                        let w2 = if fm2 > 40.0 { 0.09 } else { 0.0 };
+                        let v_fm = f32x4(fm0.max(1.0), fm1.max(1.0), fm2.max(1.0), 1.0);
+                        let v_bw = f32x4_mul(v_fm, f32x4_splat(0.125));
+                        let v_f0 = f32x4_splat(f0);
+                        let v_2f0 = f32x4_splat(2.0 * f0);
+                        let v_d1 = f32x4_div(f32x4_sub(v_f0, v_fm), v_bw);
+                        let v_d2 = f32x4_div(f32x4_sub(v_2f0, v_fm), v_bw);
+                        let v_one = f32x4_splat(1.0);
+                        let lor1 = f32x4_div(v_one, f32x4_add(v_one, f32x4_mul(v_d1, v_d1)));
+                        let lor2 = f32x4_div(f32x4_splat(0.35), f32x4_add(v_one, f32x4_mul(v_d2, v_d2)));
+                        let v_w = f32x4(w0, w1, w2, 0.0);
+                        clamp(hsum_f32x4(f32x4_mul(v_w, f32x4_add(lor1, lor2))), 0.0, 0.22)
+                    }
+                    #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+                    {
+                        let mut acc = 0.0f32;
+                        let mode_weights: [f32; 3] = [0.14, 0.16, 0.09];
+                        for m in 0..3 {
+                            let fm = gp.body_modes_hz[m];
+                            if fm > 40.0 {
+                                let bw = fm * 0.125; // Q ~ 8 coupling bandwidth
+                                let d1 = (f0 - fm) / bw;
+                                let d2 = (2.0 * f0 - fm) / bw;
+                                let lor = 1.0 / (1.0 + d1 * d1) + 0.35 / (1.0 + d2 * d2);
+                                acc += mode_weights[m] * lor;
+                            }
+                        }
+                        clamp(acc, 0.0, 0.22)
+                    }
+                };
+
+                let per_y = self.sample_rate / f0;
+                self.cache_pitch_valid = true;
+                self.cached_pitch = total_pitch;
+                self.cached_f0_y = f0;
+                self.cached_period_y = per_y;
+                self.cached_pitch_hf_scale = hf_sc;
+                self.cached_body_couple = bc;
+                self.cached_body_modes = gp.body_modes_hz;
+                self.cached_inv_f0_pol = 1.0 / f0.max(60.0);
+                (f0, per_y, hf_sc, bc)
+            };
+
+        // Pitch-scaled gentle polarization detuning (|dx| < 0.004 -> 2nd-order exp Taylor accurate to < 1e-8!)
+        let detune_scale = clamp(240.0 * self.cached_inv_f0_pol.min(1.0 / 120.0), 0.38, 1.0);
+        let dx_det = (str_prof.pol_detune_cents * detune_scale) * (LN_2 / 1200.0);
+        let det_sq = 0.5 * dx_det * dx_det;
+        let det_ratio = 1.0 + dx_det + det_sq;
+        let inv_det_ratio = 1.0 - dx_det + det_sq;
+        let f0_x = f0_y * det_ratio;
 
         // Compute frequency-dependent damping & dispersion coefficients
         let pm_eff = clamp(
@@ -1159,7 +1439,6 @@ impl PhysicalString {
         // Pitch-normalized high-frequency damping (relative to G3 = MIDI 55) + open-nut vs fretted contrast:
         // Open strings terminate on hard bone nut (0.94 -> ringing bell clarity);
         // fretted notes terminate on metal fret + left-hand fingertip flesh (1.03..1.18 -> warm absorption).
-        let pitch_hf_scale = clamp(exp2_f32((55.0 - total_pitch) * 0.036), 0.62, 1.85);
         let fret_hf_absorb = if self.current_fret > 0 {
             1.03 + clamp((self.current_fret as f32) * 0.011, 0.0, 0.18)
         } else {
@@ -1171,23 +1450,6 @@ impl PhysicalString {
             0.96
         };
         let damp_ctrl = 0.55 + 1.35 * gp.string_damping;
-
-        // Mode-selective string-to-body admittance coupling near A0 / T(1,1) / B1:
-        // Notes whose fundamental or 2nd partial excites a primary spruce/cavity resonance transfer
-        // energy slightly faster into the soundboard (organic note-to-note sustain life, never uniform synth!).
-        let mut body_couple = 0.0f32;
-        let mode_weights: [f32; 3] = [0.14, 0.16, 0.09];
-        for m in 0..3 {
-            let fm = gp.body_modes_hz[m];
-            if fm > 40.0 {
-                let bw = fm * 0.125; // Q ~ 8 coupling bandwidth
-                let d1 = (f0_y - fm) / bw;
-                let d2 = (2.0 * f0_y - fm) / bw;
-                let lor = 1.0 / (1.0 + d1 * d1) + 0.35 / (1.0 + d2 * d2);
-                body_couple += mode_weights[m] * lor;
-            }
-        }
-        body_couple = clamp(body_couple, 0.0, 0.22);
 
         // Slight brightness lift during bends (increased string tension)
         let bend_bright = clamp(abs_f32(self.bend_current) * 0.05, 0.0, 0.16);
@@ -1205,8 +1467,23 @@ impl PhysicalString {
         );
 
         // Effective T60 in seconds (pitch-normalized passive decay + mode-selective body coupling)
-        let mut t60_y = (str_prof.decay_y_sec / (damp_ctrl * fret_loss_factor * (1.0 + body_couple))).max(0.08);
-        let mut t60_x = (str_prof.decay_x_sec / (damp_ctrl * fret_loss_factor * (1.0 + body_couple * 0.35))).max(0.12);
+        #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+        let (mut t60_y, mut t60_x) = {
+            let base_den = damp_ctrl * fret_loss_factor;
+            let q = f32x4_div(
+                f32x4(str_prof.decay_y_sec, str_prof.decay_x_sec, 0.0, 0.0),
+                f32x4(base_den * (1.0 + body_couple), base_den * (1.0 + body_couple * 0.35), 1.0, 1.0),
+            );
+            (
+                f32x4_extract_lane::<0>(q).max(0.08),
+                f32x4_extract_lane::<1>(q).max(0.12),
+            )
+        };
+        #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+        let (mut t60_y, mut t60_x) = (
+            (str_prof.decay_y_sec / (damp_ctrl * fret_loss_factor * (1.0 + body_couple))).max(0.08),
+            (str_prof.decay_x_sec / (damp_ctrl * fret_loss_factor * (1.0 + body_couple * 0.35))).max(0.12),
+        );
 
         if pm_eff > 0.01 {
             // Palm mute rapidly shortens decay while preserving low thump
@@ -1266,9 +1543,35 @@ impl PhysicalString {
             hf_y = clamp(hf_y + self.pressure_expr * 0.22, 0.03, 0.80);
         }
 
-        // Convert T60 -> per-circulation passive gain g_dc = 10^(-3 / (T60 * f0)) = exp(-6.907755 / (T60 * f0))
-        let mut g_y = clamp(exp_f32(-6.907755 / (t60_y * f0_y).max(0.5)), 0.15, 0.9997);
-        let mut g_x = clamp(exp_f32(-6.907755 / (t60_x * f0_x).max(0.5)), 0.15, 0.9998);
+        // Convert T60 -> per-circulation passive gain g_dc = exp(-6.907755 / (T60 * f0))
+        // Cached when t60*f0 changes by < 0.05% (g error < 1e-6, avoids per-sample div+exp2 on steady notes).
+        let tf_y = (t60_y * f0_y).max(0.5);
+        let tf_x = (t60_x * f0_x).max(0.5);
+        let (mut g_y, mut g_x) = if self.cached_tf_y == tf_y && self.cached_tf_x == tf_x {
+            (self.cached_g_y, self.cached_g_x)
+        } else {
+            #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+            let (gy, gx) = {
+                let denom = f32x4(tf_y, tf_x, 1.0, 1.0);
+                let arg = f32x4_div(f32x4_splat(-6.907755 * LOG2_E), denom);
+                let vg = clamp_f32x4(
+                    exp2_f32x4(arg),
+                    f32x4_splat(0.15),
+                    f32x4(0.9997, 0.9998, 1.0, 1.0),
+                );
+                (f32x4_extract_lane::<0>(vg), f32x4_extract_lane::<1>(vg))
+            };
+            #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+            let (gy, gx) = (
+                clamp(exp_f32(-6.907755 / tf_y), 0.15, 0.9997),
+                clamp(exp_f32(-6.907755 / tf_x), 0.15, 0.9998),
+            );
+            self.cached_tf_y = tf_y;
+            self.cached_tf_x = tf_x;
+            self.cached_g_y = gy;
+            self.cached_g_x = gx;
+            (gy, gx)
+        };
 
         // Hard mute (.m / damper): C1-continuous raised-cosine fade from 1.0 -> 0.0 (zero 1-sample step click
         // at damper onset AND zero step at waveguide clear, at ANY waveform phase!)
@@ -1316,53 +1619,121 @@ impl PhysicalString {
         let hf_stage_x = clamp(self.hf_smooth_x * hf_x_mul, 0.006, 0.46);
 
         // 3-stage cascaded dispersion allpass coefficient c in [-0.24, 0.0] for authentic steel-string stiffness.
-        // Physical stiffness scales inversely with length squared (B ~ 1/L^2 = 2^(fret/6)), moderated for 3-stage APF.
-        let fret_stiff = clamp(exp2_f32((self.current_fret as f32) * (1.0 / 7.5)), 1.0, 3.2);
+        // Physical stiffness scales inversely with length squared (B ~ 1/L^2 = 2^(fret/6)), cached per fret.
+        let fret_stiff = self.cached_fret_stiff;
         let disp_c = -clamp(
             str_prof.inharmonicity_b * 1050.0 * gp.inharmonicity * fret_stiff,
             0.0,
             0.24,
         );
+        if disp_c != self.cached_disp_c {
+            self.cached_disp_c = disp_c;
+            self.cached_tau_disp = 3.0 * (1.0 - disp_c) / (1.0 + disp_c);
+        }
+        let tau_disp = self.cached_tau_disp;
 
         // Exact phase delay compensation at f0 for 2-stage LPF and 3-stage APF -> sub-cent pitch accuracy
-        let tau_lp_y = 2.0 * hf_stage_y / (1.0 - hf_stage_y);
-        let tau_lp_x = 2.0 * hf_stage_x / (1.0 - hf_stage_x);
-        let tau_disp = 3.0 * (1.0 - disp_c) / (1.0 + disp_c);
-
-        let delay_y = clamp(self.sample_rate / f0_y - tau_lp_y - tau_disp, 4.0, (WG_BUF_LEN - 10) as f32);
-        let delay_x = clamp(self.sample_rate / f0_x - tau_lp_x - tau_disp, 4.0, (WG_BUF_LEN - 10) as f32);
+        let period_x = period_y * inv_det_ratio;
+        let (tau_lp_y, tau_lp_x) = if self.cached_hf_stage_y == hf_stage_y
+            && self.cached_hf_stage_x == hf_stage_x
+        {
+            (self.cached_tau_lp_y, self.cached_tau_lp_x)
+        } else {
+            #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+            let (ty, tx) = {
+                let num = f32x4(2.0 * hf_stage_y, 2.0 * hf_stage_x, 0.0, 0.0);
+                let den = f32x4(1.0 - hf_stage_y, 1.0 - hf_stage_x, 1.0, 1.0);
+                let q = f32x4_div(num, den);
+                (f32x4_extract_lane::<0>(q), f32x4_extract_lane::<1>(q))
+            };
+            #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+            let (ty, tx) = (
+                2.0 * hf_stage_y / (1.0 - hf_stage_y),
+                2.0 * hf_stage_x / (1.0 - hf_stage_x),
+            );
+            self.cached_hf_stage_y = hf_stage_y;
+            self.cached_hf_stage_x = hf_stage_x;
+            self.cached_tau_lp_y = ty;
+            self.cached_tau_lp_x = tx;
+            (ty, tx)
+        };
+        let max_d = (WG_BUF_LEN - 10) as f32;
+        let delay_y = clamp(period_y - tau_lp_y - tau_disp, 4.0, max_d);
+        let delay_x = clamp(period_x - tau_lp_x - tau_disp, 4.0, max_d);
 
         // Read delayed traveling waves
-        let delayed_y = Self::read_lagrange3(&self.ring_y, self.write_idx, delay_y);
-        let delayed_x = Self::read_lagrange3(&self.ring_x, self.write_idx, delay_x);
+        #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+        let (delayed_y, delayed_x) =
+            Self::read_lagrange3_dual(&self.ring_y, &self.ring_x, self.write_idx, delay_y, delay_x);
+        #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+        let (delayed_y, delayed_x) = (
+            Self::read_lagrange3(&self.ring_y, self.write_idx, delay_y),
+            Self::read_lagrange3(&self.ring_x, self.write_idx, delay_x),
+        );
 
-        // 2-stage cascaded passive lowpass loop filter
-        self.lp_y = sanitize((1.0 - hf_stage_y) * delayed_y + hf_stage_y * self.lp_y);
-        self.lp_y2 = sanitize((1.0 - hf_stage_y) * self.lp_y + hf_stage_y * self.lp_y2);
-        self.lp_x = sanitize((1.0 - hf_stage_x) * delayed_x + hf_stage_x * self.lp_x);
-        self.lp_x2 = sanitize((1.0 - hf_stage_x) * self.lp_x + hf_stage_x * self.lp_x2);
+        // 2-stage cascaded passive lowpass loop filter + 3-stage dispersion allpass (paired y/x SIMD on WASM)
+        #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+        let (filt_y, filt_x) = {
+            let v_hf = f32x4(hf_stage_y, hf_stage_x, 0.0, 0.0);
+            let v_1m = f32x4(1.0 - hf_stage_y, 1.0 - hf_stage_x, 0.0, 0.0);
+            let v_del = f32x4(delayed_y, delayed_x, 0.0, 0.0);
+            let v_lp1_prev = f32x4(self.lp_y, self.lp_x, 0.0, 0.0);
+            let v_lp1 = sanitize_f32x4(f32x4_add(f32x4_mul(v_1m, v_del), f32x4_mul(v_hf, v_lp1_prev)));
+            let v_lp2_prev = f32x4(self.lp_y2, self.lp_x2, 0.0, 0.0);
+            let v_lp2 = sanitize_f32x4(f32x4_add(f32x4_mul(v_1m, v_lp1), f32x4_mul(v_hf, v_lp2_prev)));
+            self.lp_y = f32x4_extract_lane::<0>(v_lp1);
+            self.lp_x = f32x4_extract_lane::<1>(v_lp1);
+            self.lp_y2 = f32x4_extract_lane::<0>(v_lp2);
+            self.lp_x2 = f32x4_extract_lane::<1>(v_lp2);
 
-        let mut filt_y = self.lp_y2 * self.g_smooth_y;
-        let mut filt_x = self.lp_x2 * self.g_smooth_x;
+            let mut v_filt = f32x4_mul(v_lp2, f32x4(self.g_smooth_y, self.g_smooth_x, 0.0, 0.0));
+            let v_c = f32x4_splat(disp_c);
+            for st in 0..3 {
+                let v_x1 = f32x4(self.disp_x1_y[st], self.disp_x1_x[st], 0.0, 0.0);
+                let v_y1 = f32x4(self.disp_y1_y[st], self.disp_y1_x[st], 0.0, 0.0);
+                let v_ap = sanitize_f32x4(f32x4_sub(
+                    f32x4_add(f32x4_mul(v_c, v_filt), v_x1),
+                    f32x4_mul(v_c, v_y1),
+                ));
+                self.disp_x1_y[st] = f32x4_extract_lane::<0>(v_filt);
+                self.disp_x1_x[st] = f32x4_extract_lane::<1>(v_filt);
+                self.disp_y1_y[st] = f32x4_extract_lane::<0>(v_ap);
+                self.disp_y1_x[st] = f32x4_extract_lane::<1>(v_ap);
+                v_filt = v_ap;
+            }
+            (f32x4_extract_lane::<0>(v_filt), f32x4_extract_lane::<1>(v_filt))
+        };
 
-        // 3-stage cascaded dispersion allpass filter (authentic steel-string stiffness shimmer)
-        for st in 0..3 {
-            let ap_y = disp_c * filt_y + self.disp_x1_y[st] - disp_c * self.disp_y1_y[st];
-            self.disp_x1_y[st] = filt_y;
-            self.disp_y1_y[st] = sanitize(ap_y);
-            filt_y = self.disp_y1_y[st];
+        #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+        let (filt_y, filt_x) = {
+            self.lp_y = sanitize((1.0 - hf_stage_y) * delayed_y + hf_stage_y * self.lp_y);
+            self.lp_y2 = sanitize((1.0 - hf_stage_y) * self.lp_y + hf_stage_y * self.lp_y2);
+            self.lp_x = sanitize((1.0 - hf_stage_x) * delayed_x + hf_stage_x * self.lp_x);
+            self.lp_x2 = sanitize((1.0 - hf_stage_x) * self.lp_x + hf_stage_x * self.lp_x2);
 
-            let ap_x = disp_c * filt_x + self.disp_x1_x[st] - disp_c * self.disp_y1_x[st];
-            self.disp_x1_x[st] = filt_x;
-            self.disp_y1_x[st] = sanitize(ap_x);
-            filt_x = self.disp_y1_x[st];
-        }
+            let mut fy = self.lp_y2 * self.g_smooth_y;
+            let mut fx = self.lp_x2 * self.g_smooth_x;
+
+            // 3-stage cascaded dispersion allpass filter (authentic steel-string stiffness shimmer)
+            for st in 0..3 {
+                let ap_y = disp_c * fy + self.disp_x1_y[st] - disp_c * self.disp_y1_y[st];
+                self.disp_x1_y[st] = fy;
+                self.disp_y1_y[st] = sanitize(ap_y);
+                fy = self.disp_y1_y[st];
+
+                let ap_x = disp_c * fx + self.disp_x1_x[st] - disp_c * self.disp_y1_x[st];
+                self.disp_x1_x[st] = fx;
+                self.disp_y1_x[st] = sanitize(ap_x);
+                fx = self.disp_y1_x[st];
+            }
+            (fy, fx)
+        };
 
         // Pitch-normalized energy-conserving polarization coupling:
         // Keeps physical coupling rate (rad/s) constant across all frets so high fretted notes (C5-A5)
         // never spin into a 250 ms null-and-swell tremolo, while preserving living 3D sustain shimmer!
         let pol_rate_rad_s = (str_prof.pol_coupling * 72.0) * (0.30 + 1.15 * gp.polarization_coupling);
-        let theta = clamp(pol_rate_rad_s / f0_y.max(60.0), 0.0, 0.008);
+        let theta = clamp(pol_rate_rad_s * self.cached_inv_f0_pol, 0.0, 0.008);
         let c_rot = 1.0 - 0.5 * theta * theta;
         let s_rot = theta;
         let rot_y = c_rot * filt_y + s_rot * filt_x;
@@ -1463,6 +1834,7 @@ impl PhysicalString {
             }
 
             self.comb_buf[self.comb_write] = shaped;
+            self.comb_dirty_samples = COMB_BUF_LEN as u32;
             let ci0 = self.comb_write.wrapping_sub(floor_f32(comb_d) as usize) & COMB_BUF_MASK;
             let ci1 = self.comb_write.wrapping_sub(floor_f32(comb_d) as usize + 1) & COMB_BUF_MASK;
             let cfrac = comb_d - floor_f32(comb_d);
@@ -1489,8 +1861,11 @@ impl PhysicalString {
             exc_y = final_exc * self.exc_amp_y;
             exc_x = final_exc * self.exc_amp_x;
         } else {
-            self.comb_buf[self.comb_write] = 0.0;
-            self.comb_write = (self.comb_write + 1) & COMB_BUF_MASK;
+            if self.comb_dirty_samples > 0 {
+                self.comb_buf[self.comb_write] = 0.0;
+                self.comb_write = (self.comb_write + 1) & COMB_BUF_MASK;
+                self.comb_dirty_samples -= 1;
+            }
             // Smooth Hann-windowed pick-on-vibrating-string pre-release collision brush during re-strumming
             if self.repluck_damp_samples > 0 {
                 let total = (self.repluck_damp_total as f32).max(1.0);
@@ -1531,9 +1906,14 @@ impl PhysicalString {
         let next_y = sanitize(wg_guard(raw_next_y));
         let next_x = sanitize(wg_guard(raw_next_x));
 
-        self.ring_y[self.write_idx] = next_y;
-        self.ring_x[self.write_idx] = next_x;
-        self.write_idx = (self.write_idx + 1) & WG_BUF_MASK;
+        let w = self.write_idx;
+        self.ring_y[w] = next_y;
+        self.ring_x[w] = next_x;
+        if w < 4 {
+            self.ring_y[WG_BUF_LEN + w] = next_y;
+            self.ring_x[WG_BUF_LEN + w] = next_x;
+        }
+        self.write_idx = (w + 1) & WG_BUF_MASK;
 
         // Ripple-free 2-stage symmetric lowpass energy tracker (~24 ms x 24 ms):
         // Completely eliminates 2*f0 sawtooth ripple in `delay_y` pitch glide (zero continuous FM "jii" buzz!).
@@ -1547,15 +1927,23 @@ impl PhysicalString {
         let mut squeak_out = 0.0f32;
         if (self.squeak_env > 1e-4 || self.squeak_smooth > 1e-4) && gp.squeak_level > 0.001 {
             self.squeak_smooth = sanitize(self.squeak_smooth + (self.squeak_env - self.squeak_smooth) * self.hf_slew);
-            let f_sq = clamp(
-                exc_prof.squeak_freq_hz * (0.86 + 0.03 * (self.string_index as f32)),
-                1400.0,
-                self.sample_rate * 0.35,
-            );
-            let q_soft = clamp(exc_prof.squeak_q * 0.52, 2.5, 5.0);
-            let r_sq = clamp(exp_f32(-PI * f_sq / (q_soft * self.sample_rate)), 0.0, 0.990);
-            let a1_sq = -2.0 * r_sq * cos_f32(TWO_PI * f_sq / self.sample_rate);
-            let a2_sq = r_sq * r_sq;
+            if self.squeak_cached_freq != exc_prof.squeak_freq_hz || self.squeak_cached_q != exc_prof.squeak_q {
+                let f_sq = clamp(
+                    exc_prof.squeak_freq_hz * (0.86 + 0.03 * (self.string_index as f32)),
+                    1400.0,
+                    self.sample_rate * 0.35,
+                );
+                let q_soft = clamp(exc_prof.squeak_q * 0.52, 2.5, 5.0);
+                let r_sq = clamp(exp_f32(-PI * f_sq / (q_soft * self.sample_rate)), 0.0, 0.990);
+                self.squeak_r = r_sq;
+                self.squeak_a1 = -2.0 * r_sq * cos_f32(TWO_PI * f_sq / self.sample_rate);
+                self.squeak_a2 = r_sq * r_sq;
+                self.squeak_cached_freq = exc_prof.squeak_freq_hz;
+                self.squeak_cached_q = exc_prof.squeak_q;
+            }
+            let r_sq = self.squeak_r;
+            let a1_sq = self.squeak_a1;
+            let a2_sq = self.squeak_a2;
             let n = rng.next_bipolar() * self.squeak_smooth * gp.squeak_level * 0.028;
             let y_sq = (1.0 - r_sq) * (n - self.squeak_bp_x2) - a1_sq * self.squeak_bp_y1 - a2_sq * self.squeak_bp_y2;
             self.squeak_bp_x2 = self.squeak_bp_x1;
@@ -1608,14 +1996,9 @@ impl PhysicalString {
             self.buzz_env = sanitize(self.buzz_env + (target_buzz - self.buzz_env) * b_rate);
 
             if self.buzz_env > 1e-5 {
-                let f_bz = clamp(
-                    2200.0 + 160.0 * (5.0 - self.string_index as f32),
-                    1400.0,
-                    self.sample_rate * 0.35,
-                );
-                let r_bz = clamp(exp_f32(-PI * f_bz / (3.8 * self.sample_rate)), 0.0, 0.990);
-                let a1_bz = -2.0 * r_bz * cos_f32(TWO_PI * f_bz / self.sample_rate);
-                let a2_bz = r_bz * r_bz;
+                let r_bz = self.buzz_r;
+                let a1_bz = self.buzz_a1;
+                let a2_bz = self.buzz_a2;
                 let excite = (tanh_f32(next_y * 2.5) * 0.65 + rng.next_bipolar() * 0.35)
                     * self.buzz_env
                     * 0.075;

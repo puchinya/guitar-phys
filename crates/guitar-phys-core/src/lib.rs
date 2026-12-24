@@ -14,6 +14,10 @@ use body_convolver::BodyConvolver;
 use generated_body_irs::body_ir_by_profile_id;
 use generated_profiles::{profile_by_id, PROFILE_STEEL_DREADNOUGHT};
 use math::{abs_f32, clamp, exp_f32, sanitize, tanh_f32, Rng};
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+use math::{simd::sin_f32x4, TWO_PI};
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+use core::arch::wasm32::{f32x4, f32x4_extract_lane, f32x4_mul, f32x4_splat};
 use profile::{GuitarProfile, STRING_COUNT};
 use string_wg::{Articulation, GlobalStringParams, PhysicalString, PickDirection, PluckParams};
 use strum::StrumParams;
@@ -763,15 +767,70 @@ impl GuitarEngine {
         // String 1 (index 0, treble E4) -> +1.0 (12F/treble mic R), String 6 (index 5, bass E2) -> -1.0 (soundhole mic L)
         const STRING_PAN: [f32; STRING_COUNT] = [1.0, 0.6, 0.2, -0.2, -0.6, -1.0];
 
+        #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+        let vib_inc = if gp.vibrato_depth_cents > 0.0 {
+            TWO_PI * gp.vibrato_rate_hz / self.sample_rate
+        } else {
+            0.0
+        };
+        #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+        let vib_scale = gp.vibrato_depth_cents * 0.01;
+
         for i in 0..frames {
             let mut bridge_sum = 0.0f32;
             let mut bridge_tilt = 0.0f32;
             let mut tap_sum = 0.0f32;
             let total_lp = self.last_bridge_bus;
 
+            // Batched 6-string vibrato LFO using WASM `simd128` branchless `sin_f32x4`
+            #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+            let vib_semi = {
+                let (p0, e0) = self.strings[0].step_vibrato_phase(vib_inc);
+                let (p1, e1) = self.strings[1].step_vibrato_phase(vib_inc);
+                let (p2, e2) = self.strings[2].step_vibrato_phase(vib_inc);
+                let (p3, e3) = self.strings[3].step_vibrato_phase(vib_inc);
+                let (p4, e4) = self.strings[4].step_vibrato_phase(vib_inc);
+                let (p5, e5) = self.strings[5].step_vibrato_phase(vib_inc);
+                if (e0 + e1 + e2 + e3 + e4 + e5) > 0.0 {
+                    let vs = f32x4_splat(vib_scale);
+                    let v03 = f32x4_mul(
+                        f32x4_mul(sin_f32x4(f32x4(p0, p1, p2, p3)), f32x4(e0, e1, e2, e3)),
+                        vs,
+                    );
+                    let v45 = if (e4 + e5) > 0.0 {
+                        f32x4_mul(
+                            f32x4_mul(sin_f32x4(f32x4(p4, p5, 0.0, 0.0)), f32x4(e4, e5, 0.0, 0.0)),
+                            vs,
+                        )
+                    } else {
+                        f32x4_splat(0.0)
+                    };
+                    [
+                        f32x4_extract_lane::<0>(v03),
+                        f32x4_extract_lane::<1>(v03),
+                        f32x4_extract_lane::<2>(v03),
+                        f32x4_extract_lane::<3>(v03),
+                        f32x4_extract_lane::<0>(v45),
+                        f32x4_extract_lane::<1>(v45),
+                    ]
+                } else {
+                    [0.0f32; STRING_COUNT]
+                }
+            };
+
             for s in 0..STRING_COUNT {
                 // True cross-string wooden bridge coupling (exclude string `s`'s own force -> zero self-feedback!)
                 let symp_drive = (total_lp - self.last_string_lp[s]) * symp_gain;
+                #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+                let (bf, tap) = self.strings[s].process_sample_with_vib(
+                    symp_drive,
+                    vib_semi[s],
+                    &self.profile.strings[s],
+                    &self.profile.excitation,
+                    &gp,
+                    &mut self.rng,
+                );
+                #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
                 let (bf, tap) = self.strings[s].process_sample(
                     symp_drive,
                     &self.profile.strings[s],

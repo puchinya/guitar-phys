@@ -134,9 +134,18 @@ flowchart TD
 
 ---
 
-## 7. サンプルレート非依存性・WASM 実行性能設計
+## 7. サンプルレート非依存性・WASM `simd128` 実行性能設計
 
-- **係数の事前計算**: `PhysicalString::prepare`・`GuitarEngine::prepare`・`BodyConvolver::configure` で全平滑・減衰係数（`bend_alpha`, `vib_alpha`, `hf_slew`, `env_alpha`, `air_lp_a`, `squeak_decay`, `xfade_decay`, `tap_decay`, `dc_r`, `rms_alpha` 等）をサンプルレートから 1 回だけ計算してキャッシュし、オーディオ処理ループ内の `exp_f32` 呼び出しを大幅に削減している。
+- **分岐なし WASM `simd128` 数学近似 (`math::simd`)**: `#![no_std]`・外部クレートゼロのまま `core::arch::wasm32` で 4 並列の `sin_f32x4` / `cos_f32x4`（`f32x4_nearest` レンジリダクション＋ビットマスク象限折り返し＋7 次ミニマックス多項式）、`exp2_f32x4` / `exp_f32x4`（`f32x4_floor`＋6 次ミニマックス多項式）、3 命令 `sanitize_f32x4`、2 命令 `clamp_f32x4` を実装。スカラー `clamp` / `sanitize` / `abs_f32` も分岐なしの `select` / ビット演算へ最適化している。
+- **`BodyConvolver` の全面 `simd128` 化**:
+  - **Partition 0 FIR (`dot128_stereo`)**: `v128_load` による 2x アンロール連続ベクトル積和＋2 段シャッフル水平加算。
+  - **FDL 複素積和（31 パーティション × 129 ビン × L/R）**: 4 ビン同時 `f32x4` 複素積和および IFFT テイル出力の `sanitize_f32x4` 書き出し。
+  - **256 点 Radix-2 FFT (`fft256`)**: ステージ別連続ツイストルテーブル（`tw_stage_cos` / `tw_stage_sin`）を用い、`len = 8..=256` の全 6 ステージを 4 バタフライ同時 `f32x4` 化。
+  - **4ch Hadamard FDN＋L/R フィルタ群**: 4 チャネルの位相更新・`sin_f32x4` 変調 LFO（`% len` 整数除算も除去）・線形補間・木質吸音 LPF・4×4 直交 Hadamard 行列を `f32x4` で一括演算し、Air Biquad・High-Shelf・3 段ディフューザ・DC ブロッカも L/R ペア SIMD 化。
+- **`PhysicalString` ホットパスの SIMD 化・キャッシュ**:
+  - **6 弦バッチ `sin_f32x4` ビブラート**: `GuitarEngine::process_block` で 6 弦のビブラート LFO を `sin_f32x4` で一括計算し、全弦ビブラート時の追加負荷を実質ゼロ化。
+  - **単一 `v128_load` 3 次ラグランジュ補間**: 遅延リング末尾に 4 サンプルのミラー領域（`WG_BUF_LEN + 4`）を設け、`read_lagrange3_dual` で y/x 2 偏波の `f32x4_floor` と連続 4 点 `v128_load` 補間を実行。2 段 LPF＋3 段分散 APF も y/x ペア SIMD 化。
+  - **係数の事前計算＆キャッシュ**: `PhysicalString::prepare`・`GuitarEngine::prepare`・`BodyConvolver::configure` での定数事前計算に加え、フレット剛性・squeak/buzz 共振器係数をキャッシュし、定常サステイン中の同一ピッチ・同一減衰パラメータ区間では周波数・ボディ連成・減衰係数をブロック長非依存のまま再利用して毎サンプルの超越関数・除算を削減している。
 - **セグメント一括処理**: `guitar-phys-wasm` の `soraoto_plugin_process` と `guitar-phys-cli` の `Timeline::render` は、アクティブな線形パラメータランプがない区間では次のイベント／パラメータ変更点までをまとめて `process_block(&mut out_l[i..seg_end], ...)` へ渡す。サンプル精度・ビット決定性を 100% 維持しつつブロック処理オーバーヘッドを最小化する。
 - **対数パラメータスケール**: `math::ln_f32` / `exp_f32` を用いて WASM 側 `norm_to_plain` で `log` スケールパラメータを `#![no_std]` 環境下で正確に展開する。
 - **メモリ・スタック設計**: WASM 側は 1 MiB の LIFO 固定アリーナ（`FixedArena`）をホスト通信・入出力バッファ専用に提供し、`BodyConvolver` の FDN バッファ（`3584 × 4`）およびディフューザ長は 48 kHz での最大 `room_size=1.0` と 96 kHz 動作の両立・省メモリ化のバランスで設計している。

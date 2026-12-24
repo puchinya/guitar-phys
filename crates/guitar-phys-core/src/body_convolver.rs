@@ -3,7 +3,13 @@ use crate::math::{clamp, cos_f32, exp_f32, one_pole_coeff, sanitize, sin_f32, TW
 use crate::profile::BridgeProfile;
 
 #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-use core::arch::wasm32::{f32x4, f32x4_add, f32x4_extract_lane, f32x4_mul, f32x4_splat};
+use crate::math::simd::{hsum_f32x4, sanitize_f32x4, sin_f32x4};
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+use core::arch::wasm32::{
+    f32x4, f32x4_add, f32x4_convert_i32x4, f32x4_extract_lane, f32x4_ge, f32x4_mul, f32x4_splat,
+    f32x4_sub, i32x4_extract_lane, i32x4_shuffle, i32x4_trunc_sat_f32x4, v128, v128_and, v128_load,
+    v128_store,
+};
 
 const PART_LEN: usize = 128;
 const FFT_LEN: usize = 256;
@@ -30,9 +36,11 @@ pub struct BodyConvolver {
     loaded_sr: f32,
     loaded_body_size: f32,
 
-    // Precomputed 256-point FFT half-length twiddle factors
+    // Precomputed 256-point FFT half-length twiddle factors + contiguous stage tables for SIMD FFT
     tw_cos: [f32; PART_LEN],
     tw_sin: [f32; PART_LEN],
+    tw_stage_cos: [f32; FFT_LEN],
+    tw_stage_sin: [f32; FFT_LEN],
     twiddles_ready: bool,
 
     // Partition 0 time-reversed taps for contiguous SIMD dot product
@@ -153,6 +161,8 @@ impl BodyConvolver {
             loaded_body_size: -1.0,
             tw_cos: [0.0; PART_LEN],
             tw_sin: [0.0; PART_LEN],
+            tw_stage_cos: [0.0; FFT_LEN],
+            tw_stage_sin: [0.0; FFT_LEN],
             twiddles_ready: false,
             h0_rev_l: [0.0; PART_LEN],
             h0_rev_r: [0.0; PART_LEN],
@@ -296,6 +306,19 @@ impl BodyConvolver {
             self.tw_cos[k] = cos_f32(angle);
             self.tw_sin[k] = sin_f32(angle);
         }
+        // Populate contiguous per-stage twiddle slices for SIMD butterflies (offset = half)
+        let mut half = 4usize;
+        let mut step = PART_LEN >> 2;
+        while half <= PART_LEN {
+            let mut tw_idx = 0usize;
+            for k in 0..half {
+                self.tw_stage_cos[half + k] = self.tw_cos[tw_idx];
+                self.tw_stage_sin[half + k] = self.tw_sin[tw_idx];
+                tw_idx += step;
+            }
+            half <<= 1;
+            step >>= 1;
+        }
         self.twiddles_ready = true;
     }
 
@@ -317,41 +340,147 @@ impl BodyConvolver {
             }
         }
 
-        let mut len = 2usize;
-        let mut step = PART_LEN; // FFT_LEN / 2
-        while len <= FFT_LEN {
-            let half = len >> 1;
+        // Stage 1: len = 2, half = 1 (w = 1 + 0i)
+        {
             let mut i = 0usize;
             while i < FFT_LEN {
-                let mut tw_idx = 0usize;
-                for k in 0..half {
-                    let wr = self.tw_cos[tw_idx];
-                    let wi = if inverse {
-                        -self.tw_sin[tw_idx]
-                    } else {
-                        self.tw_sin[tw_idx]
-                    };
-                    let idx1 = i + k;
-                    let idx2 = idx1 + half;
-                    let vr = re[idx2] * wr - im[idx2] * wi;
-                    let vi = re[idx2] * wi + im[idx2] * wr;
-                    re[idx2] = re[idx1] - vr;
-                    im[idx2] = im[idx1] - vi;
-                    re[idx1] += vr;
-                    im[idx1] += vi;
-                    tw_idx += step;
-                }
-                i += len;
+                let r0 = re[i];
+                let i0 = im[i];
+                let r1 = re[i + 1];
+                let i1 = im[i + 1];
+                re[i] = r0 + r1;
+                im[i] = i0 + i1;
+                re[i + 1] = r0 - r1;
+                im[i + 1] = i0 - i1;
+                i += 2;
             }
-            len <<= 1;
-            step >>= 1;
+        }
+        // Stage 2: len = 4, half = 2 (k=0: w=1, k=1: w=±i)
+        {
+            let sign = if inverse { 1.0f32 } else { -1.0f32 };
+            let mut i = 0usize;
+            while i < FFT_LEN {
+                // k = 0: w = (1, 0)
+                let r0 = re[i];
+                let i0 = im[i];
+                let r2 = re[i + 2];
+                let i2 = im[i + 2];
+                re[i] = r0 + r2;
+                im[i] = i0 + i2;
+                re[i + 2] = r0 - r2;
+                im[i + 2] = i0 - i2;
+                // k = 1: w = (0, sign) => v = (-im*sign, re*sign)
+                let r1 = re[i + 1];
+                let i1 = im[i + 1];
+                let r3 = re[i + 3];
+                let i3 = im[i + 3];
+                let vr = -i3 * sign;
+                let vi = r3 * sign;
+                re[i + 1] = r1 + vr;
+                im[i + 1] = i1 + vi;
+                re[i + 3] = r1 - vr;
+                im[i + 3] = i1 - vi;
+                i += 4;
+            }
+        }
+
+        // Stages 3..8: len = 8..=256 (half = 4..=128)
+        #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+        {
+            let wi_sign = f32x4_splat(if inverse { -1.0 } else { 1.0 });
+            let re_ptr = re.as_mut_ptr();
+            let im_ptr = im.as_mut_ptr();
+            let tw_c_ptr = self.tw_stage_cos.as_ptr();
+            let tw_s_ptr = self.tw_stage_sin.as_ptr();
+            let mut len = 8usize;
+            while len <= FFT_LEN {
+                let half = len >> 1;
+                let mut i = 0usize;
+                while i < FFT_LEN {
+                    let mut k = 0usize;
+                    while k < half {
+                        let idx1 = i + k;
+                        let idx2 = idx1 + half;
+                        let tw_off = half + k;
+                        // SAFETY: idx1+3 < idx2+3 < FFT_LEN and tw_off+3 < FFT_LEN
+                        unsafe {
+                            let wr = v128_load(tw_c_ptr.add(tw_off) as *const v128);
+                            let wi = f32x4_mul(v128_load(tw_s_ptr.add(tw_off) as *const v128), wi_sign);
+                            let r1 = v128_load(re_ptr.add(idx1) as *const v128);
+                            let i1 = v128_load(im_ptr.add(idx1) as *const v128);
+                            let r2 = v128_load(re_ptr.add(idx2) as *const v128);
+                            let i2 = v128_load(im_ptr.add(idx2) as *const v128);
+
+                            let vr = f32x4_sub(f32x4_mul(r2, wr), f32x4_mul(i2, wi));
+                            let vi = f32x4_add(f32x4_mul(r2, wi), f32x4_mul(i2, wr));
+
+                            v128_store(re_ptr.add(idx1) as *mut v128, f32x4_add(r1, vr));
+                            v128_store(im_ptr.add(idx1) as *mut v128, f32x4_add(i1, vi));
+                            v128_store(re_ptr.add(idx2) as *mut v128, f32x4_sub(r1, vr));
+                            v128_store(im_ptr.add(idx2) as *mut v128, f32x4_sub(i1, vi));
+                        }
+                        k += 4;
+                    }
+                    i += len;
+                }
+                len <<= 1;
+            }
+        }
+
+        #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+        {
+            let mut len = 8usize;
+            while len <= FFT_LEN {
+                let half = len >> 1;
+                let mut i = 0usize;
+                while i < FFT_LEN {
+                    for k in 0..half {
+                        let tw_off = half + k;
+                        let wr = self.tw_stage_cos[tw_off];
+                        let wi = if inverse {
+                            -self.tw_stage_sin[tw_off]
+                        } else {
+                            self.tw_stage_sin[tw_off]
+                        };
+                        let idx1 = i + k;
+                        let idx2 = idx1 + half;
+                        let vr = re[idx2] * wr - im[idx2] * wi;
+                        let vi = re[idx2] * wi + im[idx2] * wr;
+                        re[idx2] = re[idx1] - vr;
+                        im[idx2] = im[idx1] - vi;
+                        re[idx1] += vr;
+                        im[idx1] += vi;
+                    }
+                    i += len;
+                }
+                len <<= 1;
+            }
         }
 
         if inverse {
-            let inv_n = 1.0f32 / (FFT_LEN as f32);
-            for i in 0..FFT_LEN {
-                re[i] *= inv_n;
-                im[i] *= inv_n;
+            #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+            {
+                let v_inv = f32x4_splat(1.0f32 / (FFT_LEN as f32));
+                let re_ptr = re.as_mut_ptr();
+                let im_ptr = im.as_mut_ptr();
+                let mut i = 0usize;
+                while i < FFT_LEN {
+                    unsafe {
+                        let vr = v128_load(re_ptr.add(i) as *const v128);
+                        let vi = v128_load(im_ptr.add(i) as *const v128);
+                        v128_store(re_ptr.add(i) as *mut v128, f32x4_mul(vr, v_inv));
+                        v128_store(im_ptr.add(i) as *mut v128, f32x4_mul(vi, v_inv));
+                    }
+                    i += 4;
+                }
+            }
+            #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+            {
+                let inv_n = 1.0f32 / (FFT_LEN as f32);
+                for i in 0..FFT_LEN {
+                    re[i] *= inv_n;
+                    im[i] *= inv_n;
+                }
             }
         }
     }
@@ -601,46 +730,45 @@ impl BodyConvolver {
     #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
     #[inline]
     fn dot128_stereo(&self, start: usize) -> (f32, f32) {
-        let mut acc_l = f32x4_splat(0.0);
-        let mut acc_r = f32x4_splat(0.0);
+        debug_assert!(start + PART_LEN <= FFT_LEN);
+        let mut acc_l0 = f32x4_splat(0.0);
+        let mut acc_l1 = f32x4_splat(0.0);
+        let mut acc_r0 = f32x4_splat(0.0);
+        let mut acc_r1 = f32x4_splat(0.0);
+        let hist_ptr = unsafe { self.hist.as_ptr().add(start) };
+        let hl_ptr = self.h0_rev_l.as_ptr();
+        let hr_ptr = self.h0_rev_r.as_ptr();
         let mut i = 0usize;
         while i < PART_LEN {
-            let s = start + i;
-            let vx = f32x4(self.hist[s], self.hist[s + 1], self.hist[s + 2], self.hist[s + 3]);
-            let vl = f32x4(
-                self.h0_rev_l[i],
-                self.h0_rev_l[i + 1],
-                self.h0_rev_l[i + 2],
-                self.h0_rev_l[i + 3],
-            );
-            let vr = f32x4(
-                self.h0_rev_r[i],
-                self.h0_rev_r[i + 1],
-                self.h0_rev_r[i + 2],
-                self.h0_rev_r[i + 3],
-            );
-            acc_l = f32x4_add(acc_l, f32x4_mul(vx, vl));
-            acc_r = f32x4_add(acc_r, f32x4_mul(vx, vr));
-            i += 4;
+            // SAFETY: start <= PART_LEN, PART_LEN == 128 (multiple of 8), FFT_LEN == 256
+            unsafe {
+                let vx0 = v128_load(hist_ptr.add(i) as *const v128);
+                let vx1 = v128_load(hist_ptr.add(i + 4) as *const v128);
+                let vl0 = v128_load(hl_ptr.add(i) as *const v128);
+                let vl1 = v128_load(hl_ptr.add(i + 4) as *const v128);
+                let vr0 = v128_load(hr_ptr.add(i) as *const v128);
+                let vr1 = v128_load(hr_ptr.add(i + 4) as *const v128);
+                acc_l0 = f32x4_add(acc_l0, f32x4_mul(vx0, vl0));
+                acc_l1 = f32x4_add(acc_l1, f32x4_mul(vx1, vl1));
+                acc_r0 = f32x4_add(acc_r0, f32x4_mul(vx0, vr0));
+                acc_r1 = f32x4_add(acc_r1, f32x4_mul(vx1, vr1));
+            }
+            i += 8;
         }
-        let sl = f32x4_extract_lane::<0>(acc_l)
-            + f32x4_extract_lane::<1>(acc_l)
-            + f32x4_extract_lane::<2>(acc_l)
-            + f32x4_extract_lane::<3>(acc_l);
-        let sr = f32x4_extract_lane::<0>(acc_r)
-            + f32x4_extract_lane::<1>(acc_r)
-            + f32x4_extract_lane::<2>(acc_r)
-            + f32x4_extract_lane::<3>(acc_r);
-        (sl, sr)
+        (
+            hsum_f32x4(f32x4_add(acc_l0, acc_l1)),
+            hsum_f32x4(f32x4_add(acc_r0, acc_r1)),
+        )
     }
 
     #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
     #[inline]
     fn dot128_stereo(&self, start: usize) -> (f32, f32) {
+        let hist = &self.hist[start..start + PART_LEN];
         let mut sl = 0.0f32;
         let mut sr = 0.0f32;
         for i in 0..PART_LEN {
-            let x = self.hist[start + i];
+            let x = hist[i];
             sl += x * self.h0_rev_l[i];
             sr += x * self.h0_rev_r[i];
         }
@@ -664,7 +792,7 @@ impl BodyConvolver {
             self.fdl_im[head][b] = im[b];
         }
 
-        // Complex MAC across all 15 tail partitions (p = 0..15 corresponds to taps (p+1)*128 .. (p+2)*128)
+        // Complex MAC across all 31 tail partitions
         let mut acc_re_l = [0.0f32; FREQ_BINS];
         let mut acc_im_l = [0.0f32; FREQ_BINS];
         let mut acc_re_r = [0.0f32; FREQ_BINS];
@@ -683,13 +811,63 @@ impl BodyConvolver {
             let hr_re = &self.ir_re_r[p];
             let hr_im = &self.ir_im_r[p];
 
-            for b in 0..FREQ_BINS {
-                let xr = x_re[b];
-                let xi = x_im[b];
-                acc_re_l[b] += xr * hl_re[b] - xi * hl_im[b];
-                acc_im_l[b] += xr * hl_im[b] + xi * hl_re[b];
-                acc_re_r[b] += xr * hr_re[b] - xi * hr_im[b];
-                acc_im_r[b] += xr * hr_im[b] + xi * hr_re[b];
+            #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+            {
+                let mut b = 0usize;
+                let x_re_p = x_re.as_ptr();
+                let x_im_p = x_im.as_ptr();
+                let hl_re_p = hl_re.as_ptr();
+                let hl_im_p = hl_im.as_ptr();
+                let hr_re_p = hr_re.as_ptr();
+                let hr_im_p = hr_im.as_ptr();
+                let acc_rl_p = acc_re_l.as_mut_ptr();
+                let acc_il_p = acc_im_l.as_mut_ptr();
+                let acc_rr_p = acc_re_r.as_mut_ptr();
+                let acc_ir_p = acc_im_r.as_mut_ptr();
+                while b < PART_LEN {
+                    unsafe {
+                        let xr = v128_load(x_re_p.add(b) as *const v128);
+                        let xi = v128_load(x_im_p.add(b) as *const v128);
+                        let hlr = v128_load(hl_re_p.add(b) as *const v128);
+                        let hli = v128_load(hl_im_p.add(b) as *const v128);
+                        let hrr = v128_load(hr_re_p.add(b) as *const v128);
+                        let hri = v128_load(hr_im_p.add(b) as *const v128);
+
+                        let arl = v128_load(acc_rl_p.add(b) as *const v128);
+                        let ail = v128_load(acc_il_p.add(b) as *const v128);
+                        let arr = v128_load(acc_rr_p.add(b) as *const v128);
+                        let air = v128_load(acc_ir_p.add(b) as *const v128);
+
+                        let d_rl = f32x4_sub(f32x4_mul(xr, hlr), f32x4_mul(xi, hli));
+                        let d_il = f32x4_add(f32x4_mul(xr, hli), f32x4_mul(xi, hlr));
+                        let d_rr = f32x4_sub(f32x4_mul(xr, hrr), f32x4_mul(xi, hri));
+                        let d_ir = f32x4_add(f32x4_mul(xr, hri), f32x4_mul(xi, hrr));
+
+                        v128_store(acc_rl_p.add(b) as *mut v128, f32x4_add(arl, d_rl));
+                        v128_store(acc_il_p.add(b) as *mut v128, f32x4_add(ail, d_il));
+                        v128_store(acc_rr_p.add(b) as *mut v128, f32x4_add(arr, d_rr));
+                        v128_store(acc_ir_p.add(b) as *mut v128, f32x4_add(air, d_ir));
+                    }
+                    b += 4;
+                }
+                let xr = x_re[PART_LEN];
+                let xi = x_im[PART_LEN];
+                acc_re_l[PART_LEN] += xr * hl_re[PART_LEN] - xi * hl_im[PART_LEN];
+                acc_im_l[PART_LEN] += xr * hl_im[PART_LEN] + xi * hl_re[PART_LEN];
+                acc_re_r[PART_LEN] += xr * hr_re[PART_LEN] - xi * hr_im[PART_LEN];
+                acc_im_r[PART_LEN] += xr * hr_im[PART_LEN] + xi * hr_re[PART_LEN];
+            }
+
+            #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+            {
+                for b in 0..FREQ_BINS {
+                    let xr = x_re[b];
+                    let xi = x_im[b];
+                    acc_re_l[b] += xr * hl_re[b] - xi * hl_im[b];
+                    acc_im_l[b] += xr * hl_im[b] + xi * hl_re[b];
+                    acc_re_r[b] += xr * hr_re[b] - xi * hr_im[b];
+                    acc_im_r[b] += xr * hr_im[b] + xi * hr_re[b];
+                }
             }
         }
 
@@ -705,6 +883,20 @@ impl BodyConvolver {
             im[FFT_LEN - b] = -acc_im_l[b];
         }
         self.fft256(&mut re, &mut im, true);
+        #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+        {
+            let src = unsafe { re.as_ptr().add(PART_LEN) };
+            let dst = self.tail_l.as_mut_ptr();
+            let mut i = 0usize;
+            while i < PART_LEN {
+                unsafe {
+                    let v = sanitize_f32x4(v128_load(src.add(i) as *const v128));
+                    v128_store(dst.add(i) as *mut v128, v);
+                }
+                i += 4;
+            }
+        }
+        #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
         for i in 0..PART_LEN {
             self.tail_l[i] = sanitize(re[PART_LEN + i]);
         }
@@ -721,6 +913,20 @@ impl BodyConvolver {
             im[FFT_LEN - b] = -acc_im_r[b];
         }
         self.fft256(&mut re, &mut im, true);
+        #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+        {
+            let src = unsafe { re.as_ptr().add(PART_LEN) };
+            let dst = self.tail_r.as_mut_ptr();
+            let mut i = 0usize;
+            while i < PART_LEN {
+                unsafe {
+                    let v = sanitize_f32x4(v128_load(src.add(i) as *const v128));
+                    v128_store(dst.add(i) as *mut v128, v);
+                }
+                i += 4;
+            }
+        }
+        #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
         for i in 0..PART_LEN {
             self.tail_r[i] = sanitize(re[PART_LEN + i]);
         }
@@ -804,133 +1010,347 @@ impl BodyConvolver {
         let direct_l = (bf - tilt * 0.14 * self.stereo_width) * self.direct_feed_gain;
         let direct_r = (bf + tilt * 0.14 * self.stereo_width) * self.direct_feed_gain;
         let mix = self.body_mix;
-        let mut out_l = direct_l * (1.0 - mix * 0.65) + body_l * mix;
-        let mut out_r = direct_r * (1.0 - mix * 0.65) + body_r * mix;
+        let out_l = direct_l * (1.0 - mix * 0.65) + body_l * mix;
+        let out_r = direct_r * (1.0 - mix * 0.65) + body_r * mix;
 
-        // Parametric Helmholtz A0 peaking trim (L/R)
-        let al = self.air_b0 * out_l + self.air_b1 * self.air_x1_l + self.air_b2 * self.air_x2_l
-            - self.air_a1 * self.air_y1_l
-            - self.air_a2 * self.air_y2_l;
-        self.air_x2_l = self.air_x1_l;
-        self.air_x1_l = out_l;
-        self.air_y2_l = self.air_y1_l;
-        self.air_y1_l = sanitize(al);
-        out_l = self.air_y1_l;
+        // Parametric Helmholtz A0 peaking trim + high-shelf + FDN input HP/LP + 3-stage diffuser (L/R paired SIMD on WASM)
+        #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+        let (mut out_l, mut out_r, in_l, in_r) = {
+            let v_in = f32x4(out_l, out_r, 0.0, 0.0);
+            let v_x1 = f32x4(self.air_x1_l, self.air_x1_r, 0.0, 0.0);
+            let v_x2 = f32x4(self.air_x2_l, self.air_x2_r, 0.0, 0.0);
+            let v_y1 = f32x4(self.air_y1_l, self.air_y1_r, 0.0, 0.0);
+            let v_y2 = f32x4(self.air_y2_l, self.air_y2_r, 0.0, 0.0);
 
-        let ar = self.air_b0 * out_r + self.air_b1 * self.air_x1_r + self.air_b2 * self.air_x2_r
-            - self.air_a1 * self.air_y1_r
-            - self.air_a2 * self.air_y2_r;
-        self.air_x2_r = self.air_x1_r;
-        self.air_x1_r = out_r;
-        self.air_y2_r = self.air_y1_r;
-        self.air_y1_r = sanitize(ar);
-        out_r = self.air_y1_r;
+            let v_air = sanitize_f32x4(f32x4_sub(
+                f32x4_sub(
+                    f32x4_add(
+                        f32x4_add(
+                            f32x4_mul(f32x4_splat(self.air_b0), v_in),
+                            f32x4_mul(f32x4_splat(self.air_b1), v_x1),
+                        ),
+                        f32x4_mul(f32x4_splat(self.air_b2), v_x2),
+                    ),
+                    f32x4_mul(f32x4_splat(self.air_a1), v_y1),
+                ),
+                f32x4_mul(f32x4_splat(self.air_a2), v_y2),
+            ));
+            self.air_x2_l = self.air_x1_l;
+            self.air_x2_r = self.air_x1_r;
+            self.air_x1_l = out_l;
+            self.air_x1_r = out_r;
+            self.air_y2_l = self.air_y1_l;
+            self.air_y2_r = self.air_y1_r;
+            self.air_y1_l = f32x4_extract_lane::<0>(v_air);
+            self.air_y1_r = f32x4_extract_lane::<1>(v_air);
 
-        // Smooth high-shelf brightness trim
-        self.shelf_lp_l = (1.0 - self.shelf_a) * out_l + self.shelf_a * self.shelf_lp_l;
-        self.shelf_lp_r = (1.0 - self.shelf_a) * out_r + self.shelf_a * self.shelf_lp_r;
-        out_l += (out_l - self.shelf_lp_l) * self.shelf_gain;
-        out_r += (out_r - self.shelf_lp_r) * self.shelf_gain;
+            // Smooth high-shelf brightness trim (L/R SIMD)
+            let v_sh_a = f32x4_splat(self.shelf_a);
+            let v_sh_b = f32x4_splat(1.0 - self.shelf_a);
+            let v_sh_lp = f32x4_add(
+                f32x4_mul(v_sh_b, v_air),
+                f32x4_mul(v_sh_a, f32x4(self.shelf_lp_l, self.shelf_lp_r, 0.0, 0.0)),
+            );
+            self.shelf_lp_l = f32x4_extract_lane::<0>(v_sh_lp);
+            self.shelf_lp_r = f32x4_extract_lane::<1>(v_sh_lp);
+            let v_out = f32x4_add(
+                v_air,
+                f32x4_mul(f32x4_sub(v_air, v_sh_lp), f32x4_splat(self.shelf_gain)),
+            );
 
-        // 2-stage Schroeder allpass diffuser + 4-channel Hadamard FDN warm wooden studio room
-        self.fdn_hp_l = (1.0 - self.fdn_hp_a) * out_l + self.fdn_hp_a * self.fdn_hp_l;
-        self.fdn_hp_r = (1.0 - self.fdn_hp_a) * out_r + self.fdn_hp_a * self.fdn_hp_r;
-        let hp_l = out_l - self.fdn_hp_l;
-        let hp_r = out_r - self.fdn_hp_r;
-        self.fdn_in_lp_l = (1.0 - self.fdn_in_lp_a) * hp_l + self.fdn_in_lp_a * self.fdn_in_lp_l;
-        self.fdn_in_lp_r = (1.0 - self.fdn_in_lp_a) * hp_r + self.fdn_in_lp_a * self.fdn_in_lp_r;
+            // FDN input HPF + LPF (L/R SIMD)
+            let v_hp_a = f32x4_splat(self.fdn_hp_a);
+            let v_hp_st = f32x4_add(
+                f32x4_mul(f32x4_splat(1.0 - self.fdn_hp_a), v_out),
+                f32x4_mul(v_hp_a, f32x4(self.fdn_hp_l, self.fdn_hp_r, 0.0, 0.0)),
+            );
+            self.fdn_hp_l = f32x4_extract_lane::<0>(v_hp_st);
+            self.fdn_hp_r = f32x4_extract_lane::<1>(v_hp_st);
+            let v_hp = f32x4_sub(v_out, v_hp_st);
 
-        // Diffuser stage 1 (3.1 ms, g = 0.56)
-        let d1i = self.diff1_idx;
-        let d1l_rd = self.diff1_l[d1i];
-        let d1l_v = self.fdn_in_lp_l - 0.56 * d1l_rd;
-        self.diff1_l[d1i] = sanitize(d1l_v);
-        let d1l_out = d1l_rd + 0.56 * d1l_v;
+            let v_ilp_a = f32x4_splat(self.fdn_in_lp_a);
+            let v_ilp = f32x4_add(
+                f32x4_mul(f32x4_splat(1.0 - self.fdn_in_lp_a), v_hp),
+                f32x4_mul(v_ilp_a, f32x4(self.fdn_in_lp_l, self.fdn_in_lp_r, 0.0, 0.0)),
+            );
+            self.fdn_in_lp_l = f32x4_extract_lane::<0>(v_ilp);
+            self.fdn_in_lp_r = f32x4_extract_lane::<1>(v_ilp);
 
-        let d1r_rd = self.diff1_r[d1i];
-        let d1r_v = self.fdn_in_lp_r - 0.56 * d1r_rd;
-        self.diff1_r[d1i] = sanitize(d1r_v);
-        let d1r_out = d1r_rd + 0.56 * d1r_v;
-        self.diff1_idx = if d1i + 1 >= self.diff1_len { 0 } else { d1i + 1 };
+            // 3-stage Schroeder allpass diffuser (L/R paired SIMD)
+            let d1i = self.diff1_idx;
+            let d1_rd = f32x4(self.diff1_l[d1i], self.diff1_r[d1i], 0.0, 0.0);
+            let g1 = f32x4_splat(0.56);
+            let d1_v = sanitize_f32x4(f32x4_sub(v_ilp, f32x4_mul(g1, d1_rd)));
+            self.diff1_l[d1i] = f32x4_extract_lane::<0>(d1_v);
+            self.diff1_r[d1i] = f32x4_extract_lane::<1>(d1_v);
+            let d1_out = f32x4_add(d1_rd, f32x4_mul(g1, d1_v));
+            self.diff1_idx = if d1i + 1 >= self.diff1_len { 0 } else { d1i + 1 };
 
-        // Diffuser stage 2 (5.4 ms, g = 0.52)
-        let d2i = self.diff2_idx;
-        let d2l_rd = self.diff2_l[d2i];
-        let d2l_v = d1l_out - 0.52 * d2l_rd;
-        self.diff2_l[d2i] = sanitize(d2l_v);
-        let d2l_out = d2l_rd + 0.52 * d2l_v;
+            let d2i = self.diff2_idx;
+            let d2_rd = f32x4(self.diff2_l[d2i], self.diff2_r[d2i], 0.0, 0.0);
+            let g2 = f32x4_splat(0.52);
+            let d2_v = sanitize_f32x4(f32x4_sub(d1_out, f32x4_mul(g2, d2_rd)));
+            self.diff2_l[d2i] = f32x4_extract_lane::<0>(d2_v);
+            self.diff2_r[d2i] = f32x4_extract_lane::<1>(d2_v);
+            let d2_out = f32x4_add(d2_rd, f32x4_mul(g2, d2_v));
+            self.diff2_idx = if d2i + 1 >= self.diff2_len { 0 } else { d2i + 1 };
 
-        let d2r_rd = self.diff2_r[d2i];
-        let d2r_v = d1r_out - 0.52 * d2r_rd;
-        self.diff2_r[d2i] = sanitize(d2r_v);
-        let d2r_out = d2r_rd + 0.52 * d2r_v;
-        self.diff2_idx = if d2i + 1 >= self.diff2_len { 0 } else { d2i + 1 };
+            let d3i = self.diff3_idx;
+            let d3_rd = f32x4(self.diff3_l[d3i], self.diff3_r[d3i], 0.0, 0.0);
+            let g3 = f32x4_splat(0.48);
+            let d3_v = sanitize_f32x4(f32x4_sub(d2_out, f32x4_mul(g3, d3_rd)));
+            self.diff3_l[d3i] = f32x4_extract_lane::<0>(d3_v);
+            self.diff3_r[d3i] = f32x4_extract_lane::<1>(d3_v);
+            let d3_out = f32x4_add(d3_rd, f32x4_mul(g3, d3_v));
+            self.diff3_idx = if d3i + 1 >= self.diff3_len { 0 } else { d3i + 1 };
 
-        // Diffuser stage 3 (7.9 ms, g = 0.48)
-        let d3i = self.diff3_idx;
-        let d3l_rd = self.diff3_l[d3i];
-        let d3l_v = d2l_out - 0.48 * d3l_rd;
-        self.diff3_l[d3i] = sanitize(d3l_v);
-        let in_l = d3l_rd + 0.48 * d3l_v;
+            (
+                f32x4_extract_lane::<0>(v_out),
+                f32x4_extract_lane::<1>(v_out),
+                f32x4_extract_lane::<0>(d3_out),
+                f32x4_extract_lane::<1>(d3_out),
+            )
+        };
 
-        let d3r_rd = self.diff3_r[d3i];
-        let d3r_v = d2r_out - 0.48 * d3r_rd;
-        self.diff3_r[d3i] = sanitize(d3r_v);
-        let in_r = d3r_rd + 0.48 * d3r_v;
-        self.diff3_idx = if d3i + 1 >= self.diff3_len { 0 } else { d3i + 1 };
+        #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+        let (mut out_l, mut out_r, in_l, in_r) = {
+            let mut out_l = out_l;
+            let mut out_r = out_r;
+            // Parametric Helmholtz A0 peaking trim (L/R)
+            let al = self.air_b0 * out_l + self.air_b1 * self.air_x1_l + self.air_b2 * self.air_x2_l
+                - self.air_a1 * self.air_y1_l
+                - self.air_a2 * self.air_y2_l;
+            self.air_x2_l = self.air_x1_l;
+            self.air_x1_l = out_l;
+            self.air_y2_l = self.air_y1_l;
+            self.air_y1_l = sanitize(al);
+            out_l = self.air_y1_l;
 
-        // Modulated 4-channel Hadamard FDN read:
+            let ar = self.air_b0 * out_r + self.air_b1 * self.air_x1_r + self.air_b2 * self.air_x2_r
+                - self.air_a1 * self.air_y1_r
+                - self.air_a2 * self.air_y2_r;
+            self.air_x2_r = self.air_x1_r;
+            self.air_x1_r = out_r;
+            self.air_y2_r = self.air_y1_r;
+            self.air_y1_r = sanitize(ar);
+            out_r = self.air_y1_r;
+
+            // Smooth high-shelf brightness trim
+            self.shelf_lp_l = (1.0 - self.shelf_a) * out_l + self.shelf_a * self.shelf_lp_l;
+            self.shelf_lp_r = (1.0 - self.shelf_a) * out_r + self.shelf_a * self.shelf_lp_r;
+            out_l += (out_l - self.shelf_lp_l) * self.shelf_gain;
+            out_r += (out_r - self.shelf_lp_r) * self.shelf_gain;
+
+            // 3-stage Schroeder allpass diffuser input conditioning
+            self.fdn_hp_l = (1.0 - self.fdn_hp_a) * out_l + self.fdn_hp_a * self.fdn_hp_l;
+            self.fdn_hp_r = (1.0 - self.fdn_hp_a) * out_r + self.fdn_hp_a * self.fdn_hp_r;
+            let hp_l = out_l - self.fdn_hp_l;
+            let hp_r = out_r - self.fdn_hp_r;
+            self.fdn_in_lp_l = (1.0 - self.fdn_in_lp_a) * hp_l + self.fdn_in_lp_a * self.fdn_in_lp_l;
+            self.fdn_in_lp_r = (1.0 - self.fdn_in_lp_a) * hp_r + self.fdn_in_lp_a * self.fdn_in_lp_r;
+
+            // Diffuser stage 1 (3.1 ms, g = 0.56)
+            let d1i = self.diff1_idx;
+            let d1l_rd = self.diff1_l[d1i];
+            let d1l_v = self.fdn_in_lp_l - 0.56 * d1l_rd;
+            self.diff1_l[d1i] = sanitize(d1l_v);
+            let d1l_out = d1l_rd + 0.56 * d1l_v;
+
+            let d1r_rd = self.diff1_r[d1i];
+            let d1r_v = self.fdn_in_lp_r - 0.56 * d1r_rd;
+            self.diff1_r[d1i] = sanitize(d1r_v);
+            let d1r_out = d1r_rd + 0.56 * d1r_v;
+            self.diff1_idx = if d1i + 1 >= self.diff1_len { 0 } else { d1i + 1 };
+
+            // Diffuser stage 2 (5.4 ms, g = 0.52)
+            let d2i = self.diff2_idx;
+            let d2l_rd = self.diff2_l[d2i];
+            let d2l_v = d1l_out - 0.52 * d2l_rd;
+            self.diff2_l[d2i] = sanitize(d2l_v);
+            let d2l_out = d2l_rd + 0.52 * d2l_v;
+
+            let d2r_rd = self.diff2_r[d2i];
+            let d2r_v = d1r_out - 0.52 * d2r_rd;
+            self.diff2_r[d2i] = sanitize(d2r_v);
+            let d2r_out = d2r_rd + 0.52 * d2r_v;
+            self.diff2_idx = if d2i + 1 >= self.diff2_len { 0 } else { d2i + 1 };
+
+            // Diffuser stage 3 (7.9 ms, g = 0.48)
+            let d3i = self.diff3_idx;
+            let d3l_rd = self.diff3_l[d3i];
+            let d3l_v = d2l_out - 0.48 * d3l_rd;
+            self.diff3_l[d3i] = sanitize(d3l_v);
+            let il = d3l_rd + 0.48 * d3l_v;
+
+            let d3r_rd = self.diff3_r[d3i];
+            let d3r_v = d2r_out - 0.48 * d3r_rd;
+            self.diff3_r[d3i] = sanitize(d3r_v);
+            let ir = d3r_rd + 0.48 * d3r_v;
+            self.diff3_idx = if d3i + 1 >= self.diff3_len { 0 } else { d3i + 1 };
+
+            (out_l, out_r, il, ir)
+        };
+
+        // Modulated 4-channel Hadamard FDN read & update:
         // Note: `fdn_buf[k][w_idx]` holds the sample written `len` samples ago; `w_idx + m` (mod len)
         // holds the sample written `len - m` samples ago (`18..43 ms` delay — NEVER `1..9` samples!).
-        let mut y = [0.0f32; 4];
-        for k in 0..4 {
-            let len = self.fdn_len[k];
-            let w_idx = self.fdn_idx[k];
-            self.fdn_mod_phase[k] += self.fdn_mod_inc[k];
-            if self.fdn_mod_phase[k] >= TWO_PI {
-                self.fdn_mod_phase[k] -= TWO_PI;
+        let (room_l, room_r) = {
+            #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+            {
+                // 4-lane SIMD phase advance + branchless wrap into [0, TWO_PI)
+                let two_pi = f32x4_splat(TWO_PI);
+                let ph_raw = unsafe {
+                    f32x4_add(
+                        v128_load(self.fdn_mod_phase.as_ptr() as *const v128),
+                        v128_load(self.fdn_mod_inc.as_ptr() as *const v128),
+                    )
+                };
+                let wrap_mask = f32x4_ge(ph_raw, two_pi);
+                let ph = f32x4_sub(ph_raw, v128_and(two_pi, wrap_mask));
+                unsafe {
+                    v128_store(self.fdn_mod_phase.as_mut_ptr() as *mut v128, ph);
+                }
+
+                // 4-lane branchless SIMD sin approximation -> mod_off in [1.0, 9.0]
+                let mod_off = f32x4_add(f32x4_splat(5.0), f32x4_mul(f32x4_splat(4.0), sin_f32x4(ph)));
+                let m_int_v = i32x4_trunc_sat_f32x4(mod_off);
+                let m_frac = f32x4_sub(mod_off, f32x4_convert_i32x4(m_int_v));
+
+                let m0 = i32x4_extract_lane::<0>(m_int_v) as usize;
+                let m1 = i32x4_extract_lane::<1>(m_int_v) as usize;
+                let m2 = i32x4_extract_lane::<2>(m_int_v) as usize;
+                let m3 = i32x4_extract_lane::<3>(m_int_v) as usize;
+
+                #[inline]
+                fn fdn_read_pair(buf: &[f32; FDN_BUF_LEN], w_idx: usize, len: usize, m: usize) -> (f32, f32) {
+                    let sum = w_idx + m;
+                    let r0 = if sum >= len { sum - len } else { sum };
+                    let r1 = if r0 + 1 >= len { 0 } else { r0 + 1 };
+                    (buf[r0], buf[r1])
+                }
+
+                let (a0, b0) = fdn_read_pair(&self.fdn_buf[0], self.fdn_idx[0], self.fdn_len[0], m0);
+                let (a1, b1) = fdn_read_pair(&self.fdn_buf[1], self.fdn_idx[1], self.fdn_len[1], m1);
+                let (a2, b2) = fdn_read_pair(&self.fdn_buf[2], self.fdn_idx[2], self.fdn_len[2], m2);
+                let (a3, b3) = fdn_read_pair(&self.fdn_buf[3], self.fdn_idx[3], self.fdn_len[3], m3);
+
+                let v_s0 = f32x4(a0, a1, a2, a3);
+                let v_s1 = f32x4(b0, b1, b2, b3);
+                let raw = f32x4_add(v_s0, f32x4_mul(f32x4_sub(v_s1, v_s0), m_frac));
+
+                // 4-lane 1-pole wood absorption LPF + gain
+                let lp_a = f32x4_splat(self.fdn_lp_a);
+                let lp_b = f32x4_splat(1.0 - self.fdn_lp_a);
+                let prev_lp = unsafe { v128_load(self.fdn_lp.as_ptr() as *const v128) };
+                let lp = sanitize_f32x4(f32x4_add(f32x4_mul(lp_b, raw), f32x4_mul(lp_a, prev_lp)));
+                unsafe {
+                    v128_store(self.fdn_lp.as_mut_ptr() as *mut v128, lp);
+                }
+                let gains = unsafe { v128_load(self.fdn_gain.as_ptr() as *const v128) };
+                let vy = f32x4_mul(lp, gains);
+
+                // Orthogonal 4x4 Hadamard matrix via 2 SIMD butterfly shuffles:
+                // s1 = [y0+y1, y0-y1, y2+y3, y2-y3]
+                // m  = 0.5 * [s1[0]+s1[2], s1[1]+s1[3], s1[0]-s1[2], s1[1]-s1[3]]
+                let p_even = i32x4_shuffle::<0, 0, 2, 2>(vy, vy);
+                let p_odd = i32x4_shuffle::<1, 1, 3, 3>(vy, vy);
+                let s1 = f32x4_add(p_even, f32x4_mul(p_odd, f32x4(1.0, -1.0, 1.0, -1.0)));
+                let q_lo = i32x4_shuffle::<0, 1, 0, 1>(s1, s1);
+                let q_hi = i32x4_shuffle::<2, 3, 2, 3>(s1, s1);
+                let vm = f32x4_mul(
+                    f32x4_splat(0.5),
+                    f32x4_add(q_lo, f32x4_mul(q_hi, f32x4(1.0, 1.0, -1.0, -1.0))),
+                );
+
+                let v_inj = f32x4(in_l * 0.52, in_r * 0.52, -in_l * 0.48, in_r * 0.48);
+                let v_feeds = sanitize_f32x4(f32x4_add(vm, v_inj));
+
+                let i0 = self.fdn_idx[0];
+                let i1 = self.fdn_idx[1];
+                let i2 = self.fdn_idx[2];
+                let i3 = self.fdn_idx[3];
+                self.fdn_buf[0][i0] = f32x4_extract_lane::<0>(v_feeds);
+                self.fdn_buf[1][i1] = f32x4_extract_lane::<1>(v_feeds);
+                self.fdn_buf[2][i2] = f32x4_extract_lane::<2>(v_feeds);
+                self.fdn_buf[3][i3] = f32x4_extract_lane::<3>(v_feeds);
+                self.fdn_idx[0] = if i0 + 1 >= self.fdn_len[0] { 0 } else { i0 + 1 };
+                self.fdn_idx[1] = if i1 + 1 >= self.fdn_len[1] { 0 } else { i1 + 1 };
+                self.fdn_idx[2] = if i2 + 1 >= self.fdn_len[2] { 0 } else { i2 + 1 };
+                self.fdn_idx[3] = if i3 + 1 >= self.fdn_len[3] { 0 } else { i3 + 1 };
+
+                // room_l = m1, room_r = m2
+                (f32x4_extract_lane::<1>(vm), f32x4_extract_lane::<2>(vm))
             }
-            let mod_off = 5.0 + 4.0 * sin_f32(self.fdn_mod_phase[k]); // in [1.0, 9.0] -> delay = len - mod_off
-            let m_int = mod_off as usize;
-            let m_frac = mod_off - (m_int as f32);
-            let r0 = (w_idx + m_int) % len;
-            let r1 = if r0 + 1 >= len { 0 } else { r0 + 1 };
-            let raw = self.fdn_buf[k][r0] * (1.0 - m_frac) + self.fdn_buf[k][r1] * m_frac;
-            self.fdn_lp[k] = sanitize((1.0 - self.fdn_lp_a) * raw + self.fdn_lp_a * self.fdn_lp[k]);
-            y[k] = self.fdn_lp[k] * self.fdn_gain[k];
-        }
-        // Orthogonal 4x4 Hadamard feedback mix
-        let m0 = 0.5 * (y[0] + y[1] + y[2] + y[3]);
-        let m1 = 0.5 * (y[0] - y[1] + y[2] - y[3]);
-        let m2 = 0.5 * (y[0] + y[1] - y[2] - y[3]);
-        let m3 = 0.5 * (y[0] - y[1] - y[2] + y[3]);
-        let feeds = [
-            m0 + in_l * 0.52,
-            m1 + in_r * 0.52,
-            m2 - in_l * 0.48,
-            m3 + in_r * 0.48,
-        ];
-        for k in 0..4 {
-            let idx = self.fdn_idx[k];
-            self.fdn_buf[k][idx] = sanitize(feeds[k]);
-            self.fdn_idx[k] = if idx + 1 >= self.fdn_len[k] { 0 } else { idx + 1 };
-        }
-        let room_l = 0.5 * (y[0] - y[1] + y[2] - y[3]);
-        let room_r = 0.5 * (y[0] + y[1] - y[2] - y[3]);
+            #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+            {
+                let mut y = [0.0f32; 4];
+                for k in 0..4 {
+                    let len = self.fdn_len[k];
+                    let w_idx = self.fdn_idx[k];
+                    self.fdn_mod_phase[k] += self.fdn_mod_inc[k];
+                    if self.fdn_mod_phase[k] >= TWO_PI {
+                        self.fdn_mod_phase[k] -= TWO_PI;
+                    }
+                    let mod_off = 5.0 + 4.0 * sin_f32(self.fdn_mod_phase[k]); // in [1.0, 9.0] -> delay = len - mod_off
+                    let m_int = mod_off as usize;
+                    let m_frac = mod_off - (m_int as f32);
+                    let sum = w_idx + m_int;
+                    let r0 = if sum >= len { sum - len } else { sum };
+                    let r1 = if r0 + 1 >= len { 0 } else { r0 + 1 };
+                    let raw = self.fdn_buf[k][r0] * (1.0 - m_frac) + self.fdn_buf[k][r1] * m_frac;
+                    self.fdn_lp[k] = sanitize((1.0 - self.fdn_lp_a) * raw + self.fdn_lp_a * self.fdn_lp[k]);
+                    y[k] = self.fdn_lp[k] * self.fdn_gain[k];
+                }
+                // Orthogonal 4x4 Hadamard feedback mix
+                let m0 = 0.5 * (y[0] + y[1] + y[2] + y[3]);
+                let m1 = 0.5 * (y[0] - y[1] + y[2] - y[3]);
+                let m2 = 0.5 * (y[0] + y[1] - y[2] - y[3]);
+                let m3 = 0.5 * (y[0] - y[1] - y[2] + y[3]);
+                let feeds = [
+                    m0 + in_l * 0.52,
+                    m1 + in_r * 0.52,
+                    m2 - in_l * 0.48,
+                    m3 + in_r * 0.48,
+                ];
+                for k in 0..4 {
+                    let idx = self.fdn_idx[k];
+                    self.fdn_buf[k][idx] = sanitize(feeds[k]);
+                    self.fdn_idx[k] = if idx + 1 >= self.fdn_len[k] { 0 } else { idx + 1 };
+                }
+                (m1, m2)
+            }
+        };
         // Independent studio room ambience wet gain (room_mix = 0.0 -> 100% dry; 0.35 -> natural studio ~0.084)
         let room_wet = 0.24 * self.room_mix * (0.45 + 0.55 * self.stereo_width);
         out_l += room_l * room_wet;
         out_r += room_r * room_wet;
 
         // First-order DC blocker (sample-rate-calibrated ~18 Hz)
-        let dc_r = self.dc_r;
-        let yl = out_l - self.dc_x1_l + dc_r * self.dc_y1_l;
-        self.dc_x1_l = out_l;
-        self.dc_y1_l = sanitize(yl);
+        #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+        {
+            let v_out = f32x4(out_l, out_r, 0.0, 0.0);
+            let v_x1 = f32x4(self.dc_x1_l, self.dc_x1_r, 0.0, 0.0);
+            let v_y1 = f32x4(self.dc_y1_l, self.dc_y1_r, 0.0, 0.0);
+            let v_dc = sanitize_f32x4(f32x4_add(
+                f32x4_sub(v_out, v_x1),
+                f32x4_mul(f32x4_splat(self.dc_r), v_y1),
+            ));
+            self.dc_x1_l = out_l;
+            self.dc_x1_r = out_r;
+            self.dc_y1_l = f32x4_extract_lane::<0>(v_dc);
+            self.dc_y1_r = f32x4_extract_lane::<1>(v_dc);
+        }
+        #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+        {
+            let dc_r = self.dc_r;
+            let yl = out_l - self.dc_x1_l + dc_r * self.dc_y1_l;
+            self.dc_x1_l = out_l;
+            self.dc_y1_l = sanitize(yl);
 
-        let yr = out_r - self.dc_x1_r + dc_r * self.dc_y1_r;
-        self.dc_x1_r = out_r;
-        self.dc_y1_r = sanitize(yr);
+            let yr = out_r - self.dc_x1_r + dc_r * self.dc_y1_r;
+            self.dc_x1_r = out_r;
+            self.dc_y1_r = sanitize(yr);
+        }
 
         let ea = self.energy_a;
         self.out_energy =
