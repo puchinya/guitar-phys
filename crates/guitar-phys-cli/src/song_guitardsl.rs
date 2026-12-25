@@ -62,11 +62,16 @@ impl HumanRng {
 fn chord_voicing(name: &str) -> [Option<i32>; 6] {
     match name.trim() {
         "C" => [None, Some(3), Some(2), Some(0), Some(1), Some(0)],
+        "Cadd9" => [None, Some(3), Some(2), Some(0), Some(3), Some(3)],
         "Cmaj7" => [None, Some(3), Some(2), Some(0), Some(0), Some(0)],
         "G" => [Some(3), Some(2), Some(0), Some(0), Some(0), Some(3)],
+        "G6" => [Some(3), Some(2), Some(0), Some(0), Some(0), Some(0)],
         "G/B" => [None, Some(2), Some(0), Some(0), Some(3), Some(3)],
         "G7" => [Some(3), Some(2), Some(0), Some(0), Some(0), Some(1)],
         "D" => [None, None, Some(0), Some(2), Some(3), Some(2)],
+        "D/F#" => [Some(2), Some(0), Some(0), Some(2), Some(3), Some(2)],
+        "Dsus4" => [None, None, Some(0), Some(2), Some(3), Some(3)],
+        "Dadd9" => [None, None, Some(0), Some(2), Some(3), Some(0)],
         "Dm" => [None, None, Some(0), Some(2), Some(3), Some(1)],
         "Dm7" => [None, None, Some(0), Some(2), Some(1), Some(1)],
         "A" => [None, Some(0), Some(2), Some(2), Some(2), Some(0)],
@@ -76,6 +81,7 @@ fn chord_voicing(name: &str) -> [Option<i32>; 6] {
         "E" => [Some(0), Some(2), Some(2), Some(1), Some(0), Some(0)],
         "Em" => [Some(0), Some(2), Some(2), Some(0), Some(0), Some(0)],
         "Em7" => [Some(0), Some(2), Some(2), Some(0), Some(3), Some(3)],
+        "Em9" => [Some(0), Some(2), Some(2), Some(0), Some(3), Some(2)],
         "E7" => [Some(0), Some(2), Some(0), Some(1), Some(0), Some(0)],
         "F" => [Some(1), Some(3), Some(3), Some(2), Some(1), Some(1)],
         "Fm" => [Some(1), Some(3), Some(3), Some(1), Some(1), Some(1)],
@@ -725,7 +731,17 @@ pub fn render_gozen0jino_page(guitardsl_path: &Path, out_dir: &Path, strum_param
         song.bpm,
         dur_min
     );
-    save_and_report(out_dir, "06_gozen0jino_page.wav", &mix_l, &mix_r);
-    save_and_report(out_dir, "06_gozen0jino_page_chords.wav", &rhy_l[..n], &rhy_r[..n]);
-    save_and_report(out_dir, "06_gozen0jino_page_melody.wav", &lead_l[..n], &lead_r[..n]);
+    let stem = guitardsl_path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("song");
+    if stem == "sample_gozen0jino_page" {
+        save_and_report(out_dir, "06_gozen0jino_page.wav", &mix_l, &mix_r);
+        save_and_report(out_dir, "06_gozen0jino_page_chords.wav", &rhy_l[..n], &rhy_r[..n]);
+        save_and_report(out_dir, "06_gozen0jino_page_melody.wav", &lead_l[..n], &lead_r[..n]);
+    } else {
+        save_and_report(out_dir, &format!("{}.wav", stem), &mix_l, &mix_r);
+        save_and_report(out_dir, &format!("{}_chords.wav", stem), &rhy_l[..n], &rhy_r[..n]);
+        save_and_report(out_dir, &format!("{}_melody.wav", stem), &lead_l[..n], &lead_r[..n]);
+    }
 }

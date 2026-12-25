@@ -1206,6 +1206,324 @@ fn render_11_wood_and_string_comparison(out_dir: &Path, strum_params: StrumParam
     save_and_report(out_dir, "11_wood_and_string_comparison.wav", &full_l, &full_r);
 }
 
+fn render_12_eval_dynamic_fingerstyle_ballad(out_dir: &Path) {
+    // v1.0.0 Evaluation Song 1 (OM Mahogany + Phosphor Bronze, ~28 s):
+    // Evaluates pp->ff dynamics, bass-to-treble non-pumping (130 Hz sidechain HPF), high-fret intonation (7F-14F),
+    // Hammer-on vs Pull-off fret-end physics, open-string sympathetic halo, x-dipole sustain bloom, and Jot FDN room.
+    let mut tl = Timeline::new();
+    let bpm = 76.0f32;
+    let eighth = 30.0 / bpm;
+    let mut t = 0.25f32;
+
+    // Part A (pp -> mp): Intimate Gadd9 - D/F# - Em7 - Cadd9 arpeggio with thumb bass + finger melody & pull-offs
+    let part_a: [((u8, i32), [(u8, i32, f32); 7]); 4] = [
+        // G6/9: bass E6(3F) + singing treble melody
+        ((6, 3), [(4, 0, 0.42), (3, 2, 0.46), (2, 0, 0.52), (1, 2, 0.62), (2, 3, 0.48), (3, 2, 0.44), (1, 0, 0.56)]),
+        // Dadd9/F#: bass E6(2F) + delicate inner voices
+        ((6, 2), [(4, 0, 0.44), (3, 2, 0.48), (2, 3, 0.56), (1, 0, 0.64), (2, 3, 0.50), (3, 2, 0.46), (4, 0, 0.42)]),
+        // Em9: open E6(0F) resonant bass + high-register sparkle
+        ((6, 0), [(4, 2, 0.48), (3, 0, 0.52), (2, 3, 0.60), (1, 2, 0.68), (2, 0, 0.52), (3, 0, 0.48), (1, 0, 0.58)]),
+        // Cadd9: A5(3F) + open G3/B2/E1 sympathetic bloom
+        ((5, 3), [(4, 2, 0.46), (3, 0, 0.50), (2, 3, 0.58), (1, 0, 0.62), (2, 1, 0.52), (3, 0, 0.46), (2, 0, 0.48)]),
+    ];
+    for &(bass, pattern) in &part_a {
+        // Strong warm thumb bass anchor (tests sidechain HPF keeping treble sparkle un-pumped)
+        tl.note(t, None, bass.0, bass.1, 0.68, Articulation::LetRing, PickDirection::Thumb);
+        for (i, &(s, f, v)) in pattern.iter().enumerate() {
+            let at = t + ((i + 1) as f32) * eighth;
+            tl.note(at, None, s, f, v, Articulation::LetRing, PickDirection::Finger);
+        }
+        t += 8.0 * eighth;
+    }
+
+    // Part B (mf -> ff): High-fret singing melody (7F..14F) over open bass pedal + Hammer-on / Pull-off / Slide
+    // Bar 5: Open E6(0) + E1 7F -> Hammer 10F -> 12F -> Pull 10F -> Slide 7F
+    tl.note(t, None, 6, 0, 0.88, Articulation::LetRing, PickDirection::Thumb);
+    tl.note(t + 0.015, None, 3, 0, 0.55, Articulation::LetRing, PickDirection::Finger);
+    tl.note(t + eighth * 1.0, None, 1, 7, 0.78, Articulation::LetRing, PickDirection::Finger);
+    tl.note(t + eighth * 2.0, None, 1, 10, 0.80, Articulation::Hammer, PickDirection::Auto);
+    tl.note(t + eighth * 3.0, None, 1, 12, 0.86, Articulation::LetRing, PickDirection::Finger);
+    tl.note(t + eighth * 4.5, None, 1, 10, 0.78, Articulation::Pull, PickDirection::Auto);
+    tl.note(t + eighth * 5.5, None, 1, 7, 0.76, Articulation::Slide, PickDirection::Auto);
+    tl.note(t + eighth * 7.0, None, 2, 8, 0.72, Articulation::LetRing, PickDirection::Finger);
+    t += 8.0 * eighth;
+
+    // Bar 6: Strong A5(0) + D4(7) + G3(7) -> high E1 12F -> 14F -> Pull 12F -> Vibrato sustain
+    tl.note(t, None, 5, 0, 0.92, Articulation::LetRing, PickDirection::Thumb);
+    tl.note(t + eighth * 0.5, None, 4, 7, 0.64, Articulation::LetRing, PickDirection::Finger);
+    tl.note(t + eighth * 1.0, None, 2, 10, 0.78, Articulation::LetRing, PickDirection::Finger);
+    tl.note(t + eighth * 2.0, None, 1, 12, 0.86, Articulation::LetRing, PickDirection::Finger);
+    tl.note(t + eighth * 3.0, None, 1, 14, 0.90, Articulation::Hammer, PickDirection::Auto);
+    tl.note(t + eighth * 4.5, None, 1, 12, 0.82, Articulation::Pull, PickDirection::Auto);
+    let vib_id = tl.note(t + eighth * 5.5, Some(eighth * 2.4), 1, 10, 0.84, Articulation::Vibrato, PickDirection::Finger);
+    tl.push_sec(t + eighth * 6.0, GuitarEvent::Vibrato { event_id: vib_id, depth_norm: 0.55 });
+    t += 8.0 * eighth;
+
+    // Bar 7-8: Natural 12F & 7F harmonics + lush final G major thumb roll with long studio tail
+    for (k, &(s, node, delay)) in [(4u8, 12i32, 0.0f32), (3, 12, 0.28), (2, 12, 0.56), (1, 7, 0.88)]
+        .iter()
+        .enumerate()
+    {
+        let id = tl.alloc_id();
+        tl.push_sec(
+            t + delay,
+            GuitarEvent::NoteOn {
+                event_id: id,
+                pitch_semitones: OPEN_STD[(s - 1) as usize],
+                velocity: 0.72 + 0.03 * (k as f32),
+                articulation: Articulation::Harmonic,
+                string: Some(s),
+                fret: Some(node),
+                pick_direction: PickDirection::Finger,
+                harmonic_node: node,
+            },
+        );
+    }
+    t += 1.85;
+    for (k, &(s, f)) in [(6u8, 3i32), (5, 2), (4, 0), (3, 0), (2, 3), (1, 3)].iter().enumerate() {
+        tl.note(
+            t + (k as f32) * 0.055,
+            None,
+            s,
+            f,
+            0.76 - 0.03 * (k as f32),
+            Articulation::LetRing,
+            PickDirection::Thumb,
+        );
+    }
+
+    let (l, r) = tl.render(
+        &PROFILE_STEEL_FINGERSTYLE,
+        |eng| {
+            eng.set_plain_parameter(GuitarParamId::BodyWood, BodyWood::Mahogany as u8 as f32);
+            eng.set_plain_parameter(GuitarParamId::StringMaterial, StringMaterial::PhosphorBronze as u8 as f32);
+            eng.set_plain_parameter(GuitarParamId::FingerMix, 0.82);
+            eng.set_plain_parameter(GuitarParamId::PickPosition, 0.25);
+            eng.set_plain_parameter(GuitarParamId::SympatheticLevel, 0.52);
+            eng.set_plain_parameter(GuitarParamId::PitchGlide, 0.24);
+            eng.set_plain_parameter(GuitarParamId::BodyMix, 0.82);
+            eng.set_plain_parameter(GuitarParamId::RoomMix, 0.44);
+            eng.set_plain_parameter(GuitarParamId::RoomSize, 0.52);
+            eng.set_plain_parameter(GuitarParamId::StereoWidth, 0.66);
+        },
+        t + 3.8,
+    );
+    save_and_report(out_dir, "12_eval_dynamic_fingerstyle_ballad.wav", &l, &r);
+}
+
+fn render_13_eval_acoustic_groove_and_percussion(out_dir: &Path, strum_params: StrumParams) {
+    // v1.0.0 Evaluation Song 2 (Dreadnought Rosewood + 80/20 Bronze, ~22 s):
+    // Evaluates 16th-note same-fret re-plucking (2-phase contact damping), wound-string micro-chirp,
+    // quadratic t=0 tension pitch glide on accented low strings, palm-mute pitch stiffening + golpe thump,
+    // chord-change open-string lift puff, and stick-slip slide squeak.
+    let mut tl = Timeline::new();
+    let mut rng = Rng::new(0xE0A1_1300_2026);
+    let bpm = 112.0f32;
+    let sixteenth = 15.0 / bpm;
+    let mut t = 0.20f32;
+
+    let em7: [Option<i32>; 6] = [Some(0), Some(2), Some(2), Some(0), Some(3), Some(0)];
+    let g_maj: [Option<i32>; 6] = [Some(3), Some(2), Some(0), Some(0), Some(3), Some(3)];
+    let d_sus: [Option<i32>; 6] = [None, None, Some(0), Some(2), Some(3), Some(0)];
+    let c9: [Option<i32>; 6] = [None, Some(3), Some(2), Some(0), Some(3), Some(3)];
+    let bm7_barre: [Option<i32>; 6] = [None, Some(2), Some(4), Some(2), Some(3), Some(2)];
+
+    // Part A: Tight Palm-Mute 16th-note groove + percussive Brush backbeats (tests PM pitch lift + golpe thump)
+    let pm_chords = [em7, g_maj, c9, d_sus];
+    for &chord in &pm_chords {
+        let groove: [(usize, bool, f32, Articulation); 10] = [
+            (0, true, 0.90, Articulation::PalmMute),
+            (2, true, 0.72, Articulation::PalmMute),
+            (3, false, 0.64, Articulation::PalmMute),
+            (4, true, 0.86, Articulation::Brush),
+            (6, true, 0.80, Articulation::Normal),
+            (7, false, 0.66, Articulation::Normal),
+            (9, false, 0.62, Articulation::Normal),
+            (10, true, 0.78, Articulation::PalmMute),
+            (12, true, 0.88, Articulation::Brush),
+            (14, false, 0.70, Articulation::Normal),
+        ];
+        for &(step, down, vel, art) in &groove {
+            tl.strum_human(
+                t + (step as f32) * sixteenth,
+                &strum_params,
+                &StrumStroke {
+                    voicing: chord,
+                    down,
+                    velocity: vel,
+                    bpm,
+                    duration_beats: 0.25,
+                    articulation: art,
+                    is_arp: false,
+                    is_fermata: false,
+                    soft_thumb: false,
+                },
+                &mut rng,
+            );
+        }
+        t += 16.0 * sixteenth;
+    }
+
+    // Part B: Open energetic 16th-note acoustic chorus strums + barre shift (Em7 -> G -> Bm7 -> Cadd9)
+    // Exercises rapid same-fret re-plucking, wound-string chirp, chord-change open-string lift puff & tension glide
+    let open_chords = [em7, g_maj, bm7_barre, c9];
+    for &chord in &open_chords {
+        let pat: [(usize, bool, f32, Articulation); 9] = [
+            (0, true, 0.94, Articulation::Accent),
+            (3, false, 0.68, Articulation::Normal),
+            (4, true, 0.82, Articulation::Normal),
+            (6, false, 0.70, Articulation::Normal),
+            (8, true, 0.88, Articulation::Accent),
+            (10, true, 0.76, Articulation::Normal),
+            (11, false, 0.68, Articulation::Normal),
+            (12, true, 0.84, Articulation::Normal),
+            (14, false, 0.74, Articulation::Normal),
+        ];
+        for &(step, down, vel, art) in &pat {
+            tl.strum_human(
+                t + (step as f32) * sixteenth,
+                &strum_params,
+                &StrumStroke {
+                    voicing: chord,
+                    down,
+                    velocity: vel,
+                    bpm,
+                    duration_beats: 0.25,
+                    articulation: art,
+                    is_arp: false,
+                    is_fermata: false,
+                    soft_thumb: false,
+                },
+                &mut rng,
+            );
+        }
+        t += 16.0 * sixteenth;
+    }
+
+    // Part C: Acoustic flatpicking lick with wound-string slide squeak -> final ringing Em9 downstroke
+    tl.note(t, None, 6, 0, 0.92, Articulation::Accent, PickDirection::Down);
+    tl.note(t + sixteenth * 2.0, None, 5, 2, 0.82, Articulation::Normal, PickDirection::Down);
+    tl.note(t + sixteenth * 3.0, None, 5, 5, 0.80, Articulation::Slide, PickDirection::Auto);
+    tl.note(t + sixteenth * 6.0, None, 4, 2, 0.82, Articulation::Normal, PickDirection::Up);
+    tl.note(t + sixteenth * 8.0, None, 4, 5, 0.84, Articulation::Slide, PickDirection::Auto);
+    tl.note(t + sixteenth * 11.0, None, 4, 2, 0.78, Articulation::Slide, PickDirection::Auto);
+    t += 14.0 * sixteenth;
+    tl.strum_human(
+        t,
+        &strum_params,
+        &StrumStroke {
+            voicing: em7,
+            down: true,
+            velocity: 0.90,
+            bpm,
+            duration_beats: 4.0,
+            articulation: Articulation::LetRing,
+            is_arp: false,
+            is_fermata: true,
+            soft_thumb: false,
+        },
+        &mut rng,
+    );
+
+    let (l, r) = tl.render(
+        &PROFILE_STEEL_DREADNOUGHT,
+        |eng| {
+            eng.set_plain_parameter(GuitarParamId::BodyWood, BodyWood::Rosewood as u8 as f32);
+            eng.set_plain_parameter(GuitarParamId::StringMaterial, StringMaterial::Bronze8020 as u8 as f32);
+            eng.set_plain_parameter(GuitarParamId::PickHardness, 0.64);
+            eng.set_plain_parameter(GuitarParamId::PickNoise, 0.30);
+            eng.set_plain_parameter(GuitarParamId::PitchGlide, 0.38);
+            eng.set_plain_parameter(GuitarParamId::SqueakLevel, 0.24);
+            eng.set_plain_parameter(GuitarParamId::BodyMix, 0.78);
+            eng.set_plain_parameter(GuitarParamId::RoomMix, 0.34);
+            eng.set_plain_parameter(GuitarParamId::RoomSize, 0.44);
+            eng.set_plain_parameter(GuitarParamId::StereoWidth, 0.60);
+        },
+        t + 3.4,
+    );
+    save_and_report(out_dir, "13_eval_acoustic_groove_and_percussion.wav", &l, &r);
+}
+
+fn render_14_eval_classical_spanish_romance(out_dir: &Path) {
+    // v1.0.0 Evaluation Song 3 (Nylon Classical Concert, ~25 s):
+    // Evaluates warm cedar/rosewood classical nylon guitar in a concert acoustic room (Jot FDN room_size=0.65),
+    // singing treble melody + thumb bass + p-i-m-a triplet arpeggio, high-position 7F-12F clarity,
+    // silky nylon sustain (zero wire ring), and musical damper release.
+    let mut tl = Timeline::new();
+    let bpm = 86.0f32;
+    let triplet = 20.0 / bpm; // 3 notes per beat
+    let mut t = 0.25f32;
+
+    // Classic Romance-style 3/4 triplet progression in E minor (melody on string 1, accompaniment on strings 2 & 3)
+    let bars: [((u8, i32), [i32; 3], (u8, i32), (u8, i32)); 8] = [
+        ((6, 0), [7, 7, 7], (2, 0), (3, 0)),       // Em (B4 on 7F)
+        ((6, 0), [7, 5, 3], (2, 0), (3, 0)),       // Em descending (B4 - A4 - G4)
+        ((6, 0), [3, 2, 0], (2, 0), (3, 0)),       // Em (G4 - F#4 - E4)
+        ((6, 0), [0, 3, 7], (2, 0), (3, 0)),       // Em ascending (E4 - G4 - B4)
+        ((6, 0), [12, 12, 12], (2, 0), (3, 0)),    // Em high E5 (12F)
+        ((5, 0), [12, 10, 8], (2, 5), (3, 5)),     // Am (E5 - D5 - C5)
+        ((5, 2), [7, 8, 7], (2, 0), (3, 2)),       // B7 (B4 - C5 - B4)
+        ((6, 0), [7, 5, 3], (2, 0), (3, 0)),       // Em cadence
+    ];
+
+    for (bar_idx, &(bass, mel, mid2, mid3)) in bars.iter().enumerate() {
+        let expr_bar = if bar_idx == 4 { 1.08 } else if bar_idx >= 5 { 0.96 } else { 0.90 };
+        for beat_i in 0..3 {
+            let bt = t + ((beat_i * 3) as f32) * triplet;
+            if beat_i == 0 {
+                tl.note(bt, None, bass.0, bass.1, 0.74 * expr_bar, Articulation::LetRing, PickDirection::Thumb);
+            }
+            // Melody note on string 1 (a-finger, slightly expressive)
+            let m_vel = (0.72 + if beat_i == 0 { 0.08 } else { 0.0 }) * expr_bar;
+            tl.note(bt, None, 1, mel[beat_i], m_vel.min(0.92), Articulation::LetRing, PickDirection::Finger);
+            // Gentle inner triplet accompaniment (m -> i)
+            tl.note(bt + triplet, None, mid2.0, mid2.1, 0.44 * expr_bar, Articulation::LetRing, PickDirection::Finger);
+            tl.note(
+                bt + 2.0 * triplet,
+                None,
+                mid3.0,
+                mid3.1,
+                0.40 * expr_bar,
+                Articulation::LetRing,
+                PickDirection::Finger,
+            );
+        }
+        t += 9.0 * triplet;
+    }
+
+    // Final warm E minor cadential arpeggio roll + soft concert hall decay
+    for (k, &(s, f)) in [(6u8, 0i32), (5, 2), (4, 2), (3, 0), (2, 0), (1, 0)].iter().enumerate() {
+        tl.note(
+            t + (k as f32) * 0.068,
+            None,
+            s,
+            f,
+            0.70 - 0.02 * (k as f32),
+            Articulation::LetRing,
+            if k < 2 { PickDirection::Thumb } else { PickDirection::Finger },
+        );
+    }
+
+    let (l, r) = tl.render(
+        &PROFILE_NYLON_CLASSICAL,
+        |eng| {
+            eng.set_plain_parameter(GuitarParamId::BodyWood, BodyWood::Rosewood as u8 as f32);
+            eng.set_plain_parameter(GuitarParamId::FingerMix, 0.94);
+            eng.set_plain_parameter(GuitarParamId::PickNoise, 0.04);
+            eng.set_plain_parameter(GuitarParamId::FretBuzz, 0.06);
+            eng.set_plain_parameter(GuitarParamId::SqueakLevel, 0.12);
+            eng.set_plain_parameter(GuitarParamId::BodyMix, 0.85);
+            eng.set_plain_parameter(GuitarParamId::BodyAirResonance, 0.56);
+            eng.set_plain_parameter(GuitarParamId::BodyBrightness, 0.48);
+            eng.set_plain_parameter(GuitarParamId::RoomMix, 0.50);
+            eng.set_plain_parameter(GuitarParamId::RoomSize, 0.65);
+            eng.set_plain_parameter(GuitarParamId::StereoWidth, 0.64);
+        },
+        t + 4.2,
+    );
+    save_and_report(out_dir, "14_eval_classical_spanish_romance.wav", &l, &r);
+}
+
 fn parse_strum_cli_args(args: &[String]) -> (Option<String>, StrumParams) {
     let mut song_only: Option<String> = None;
     let mut sp = StrumParams::default();
@@ -1292,6 +1610,15 @@ fn main() {
         return;
     }
 
+    if args.iter().any(|a| a == "--eval-songs") {
+        println!("Rendering v1.0.0 final listening evaluation songs (12..14)...");
+        render_12_eval_dynamic_fingerstyle_ballad(out_dir);
+        render_13_eval_acoustic_groove_and_percussion(out_dir, strum_params);
+        render_14_eval_classical_spanish_romance(out_dir);
+        println!("Done. Evaluation files written to {}/", out_dir.display());
+        return;
+    }
+
     println!("Rendering GuitarPhys acoustic guitar samples (48 kHz / 16-bit stereo)...");
     render_01_open_strings_and_scale(out_dir);
     render_02_acoustic_8beat_strum(out_dir, strum_params);
@@ -1303,6 +1630,9 @@ fn main() {
     render_09_warm_solo_fingerstyle(out_dir);
     render_10_nylon_classical_etude(out_dir);
     render_11_wood_and_string_comparison(out_dir, strum_params);
+    render_12_eval_dynamic_fingerstyle_ballad(out_dir);
+    render_13_eval_acoustic_groove_and_percussion(out_dir, strum_params);
+    render_14_eval_classical_spanish_romance(out_dir);
 
     let local_song = Path::new("samples/sample_gozen0jino_page.guitardsl");
     let external_song = Path::new("../vscode-guitar-dsl/samples/sample_gozen0jino_page.guitardsl");

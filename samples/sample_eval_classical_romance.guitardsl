@@ -1,0 +1,28 @@
+title: Classical Spanish Romance Etude (v1.0.0 Evaluation Song 3)
+artist: GuitarPhys Evaluation Suite
+tuning: Standard
+capo: 0
+key: Em
+bpm: 86
+time: 4/4
+feel: straight
+measures_per_row: 4
+memo: Nylon Classical Concert 向け評価曲。シダー/ローズウッド＋ナイロン弦の温かみ、高ポジション（7F〜12F）の澄んだサステイン、Jot 8ch FDN コンサートルーム残響、クリックゼロのレガート＆終止を検証。
+
+let rom_arp = 4.d.arp 8.d 8.u 4.d.arp 8.d 8.u
+
+[Part A - Descending E Minor Theme]
+@dynamic: mp
+| Em  | $rom_arp |
+| Em  | $rom_arp |
+| Em  | $rom_arp |
+| Em  | $rom_arp |
+mel: | b4/4 b4/4 b4/2 | b4/4 a4/4 g4/2 | g4/4 f#4/4 e4/2 | e4/4 g4/4 b4/2 |
+
+[Part B - High Position E5 & Cadence]
+@dynamic: mf
+| Em  | $rom_arp |
+| Am  | $rom_arp |
+| B7  | $rom_arp |
+| Em  | 2.d.arp 2.d.fermata ||
+mel: | e5/4 e5/4 e5/2 | e5/4 d5/4 c5/2 | b4/4 c5/4 b4/2 | g4/4 f#4/4 e4/2 |

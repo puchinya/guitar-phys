@@ -217,8 +217,13 @@ def synthesize_body_ir(kind: str, seed: int, wood: str = "rosewood") -> tuple[li
         same_sign = 1.0 if rng.random() < (0.88 - 0.10 * mic_tilt) else -1.0
         w_r = (0.90 + 0.22 * mic_tilt) * (w_l / max(abs(w_l), 1e-6)) * same_sign * rng.uniform(0.76, 1.12)
 
-        # Bending-wave flexural dispersion: higher frequencies travel faster across spruce top + micro path spread
-        disp_ms = 0.06 + 0.48 * ((800.0 / max(freq, 800.0)) ** 0.5) + rng.uniform(0.0, 0.62)
+        # Bending-wave orthotropic flexural dispersion (along-grain spruce vs cross-grain bracing):
+        # Adds authentic 1.0..15.0 ms asymmetrical early-wood grain phase complexity while staying tight at t=0.
+        grain_split = 0.22 if (idx_grain := (len(plate_modes) % 2)) == 0 else 0.78
+        disp_ms = 0.05 + (0.42 + 0.38 * grain_split) * ((800.0 / max(freq, 800.0)) ** 0.52) + rng.uniform(0.0, 0.72)
+        if 820.0 <= freq <= 2600.0:
+            # Subtle early bridge-plate / X-bracing reflection spread across 1.2..6.5 ms
+            disp_ms += rng.uniform(0.0, 0.95) * (1.0 - (freq - 820.0) / 2100.0)
         plate_modes.append((freq, q, amp, w_l, w_r, disp_ms))
         f += step_hz
 
@@ -247,7 +252,7 @@ def synthesize_body_ir(kind: str, seed: int, wood: str = "rosewood") -> tuple[li
             env = math.exp(-sigma * k)
             ir_r[n] += scale_r * env * math.sin(w * k + phi_r)
 
-    # 3. Direct bridge-plate / saddle wooden transient (crisp tactile spruce knock + 2-sample ITD)
+    # 3. Direct bridge-plate / saddle wooden transient + early orthotropic bridge-plate knock (1.1..3.8 ms)
     direct_gain = {
         "steel_dreadnought": 0.105,
         "steel_fingerstyle": 0.108,
@@ -260,6 +265,22 @@ def synthesize_body_ir(kind: str, seed: int, wood: str = "rosewood") -> tuple[li
         ir_l[n] += direct_gain * pulse * 0.96
         if n + 2 < IR_LEN:
             ir_r[n + 2] += direct_gain * pulse * 0.94
+    # Subtle orthotropic spruce top-plate early wood dispersion cluster (1.15, 2.35, 3.70 ms)
+    early_wood = [
+        (1.15, 1180.0, 0.022,  0.90,  0.84),
+        (2.35, 1620.0, 0.016, -0.78,  0.86),
+        (3.70,  940.0, 0.018,  0.82, -0.72),
+    ]
+    for arr_ms, ef, eamp, el, er in early_wood:
+        start_n = int(round(arr_ms * 0.001 * SR))
+        w_e = 2.0 * math.pi * ef / SR
+        sig_e = math.pi * ef / (5.5 * SR)
+        for k in range(280):
+            idx_n = start_n + k
+            if idx_n < IR_LEN:
+                val = eamp * math.exp(-sig_e * k) * math.sin(w_e * k)
+                ir_l[idx_n] += val * el
+                ir_r[idx_n] += val * er
 
     # 4. Warm low-passed wood-cabinet body bloom only (NO raw HF slap-echo copies!)
     # Mahogany settles faster into dry woody warmth (1120 Hz after 3.6 ms) vs Rosewood's longer shimmer (1420 Hz after 5.2 ms).

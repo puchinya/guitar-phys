@@ -1,6 +1,6 @@
 # GuitarPhys
 
-`#![no_std]` Rust（`wasm32-unknown-unknown` + `simd128`）で実装された 6 弦物理モデリング・アコースティックギター音源（`v0.1.4`）。**soraotoDSL Plugin ABI 1.0 (`soraoto.plugin.v1`)** に準拠し、`soraoto_dsl` と `vscode-guitar-dsl` の双方で動作します（将来的な Rust 製 `SuperSynth` への組み込みも想定した ABI 非依存コア設計）。
+`#![no_std]` Rust（`wasm32-unknown-unknown` + `simd128`）で実装された 6 弦物理モデリング・アコースティックギター音源（`v1.0.0`）。**soraotoDSL Plugin ABI 1.0 (`soraoto.plugin.v1`)** に準拠し、`soraoto_dsl` と `vscode-guitar-dsl` の双方で動作します（将来的な Rust 製 `SuperSynth` への組み込みも想定した ABI 非依存コア設計）。
 
 ## 主な特徴
 
@@ -14,6 +14,7 @@
 - **[ドキュメント目次](docs/README.md)**: 全ドキュメントの構成と正本（Single Source of Truth）一覧。
 - **[音源仕様書](docs/specs/audio-engine-spec.md)**: ABI 1.0 非機能仕様、4 モデル・10 ファクトリプリセット、チューニング、Enum 識別子定義、全 37 パラメータ、15 アーティキュレーション、自動検証基準。
 - **[物理モデル・数理仕様書](docs/specs/physical-model-spec.md)**: 物理モデル全体／単一弦／ボディ＆ルームのアーキテクチャ図（Mermaid）と、ウェーブガイド・連成・Body IR 合成・デュアルマイク・8ch FDN・ダイナミクス・ストロークの全数理式。
+- **[v1.0.0 完了仕様書](docs/specs/v1-finish-line.md)**: Option A（完全物理合成）の全 7 領域 20 項目完了マップ、スコープ外境界線、完了判定 4 ゲート、および最終試聴評価用サンプル曲＆`.guitardsl` 一覧。
 - **[実装・最適化設計書](docs/design/dsp-architecture.md)**: クレート責務分離、`#![no_std]` ゼロヒープ固定メモリ設計、WASM ABI 1.0 ライフサイクルと 1 MiB LIFO アリーナ、`simd128` 最適化、キャッシュ戦略、メタデータ＆Body IR 生成パイプライン。
 
 ## ワークスペース構成
@@ -34,7 +35,7 @@
 python3 tools/generate_metadata.py
 python3 tools/generate_body_irs.py
 
-# 2. ネイティブ Rust ユニット＆音響回帰テストを実行（全 33 テスト）
+# 2. ネイティブ Rust ユニット＆音響回帰テストを実行（全 34 テスト）
 cargo test -p soraoto-plugin-abi -p guitar-phys-core
 
 # 3. Core Wasm（simd128・ホストインポート 0）をビルドしカスタムセクションを埋込
@@ -57,4 +58,7 @@ cargo run --release -p guitar-phys-cli -- \
   --song samples/sample_gozen0jino_page.guitardsl \
   --strum-speed 0.50 --strum-tempo-sync 0.70 --strum-vel-speed 0.60 \
   --strum-curve 0.25 --strum-up-strings 4 --strum-humanize 0.35 --chord-change-gap 0.40
+
+# v1.0.0 最終試聴評価用サンプル曲（12..14）のみレンダリング
+cargo run --release -p guitar-phys-cli -- --eval-songs
 ```

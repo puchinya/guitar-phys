@@ -1,10 +1,10 @@
 # GuitarPhys 物理モデル・数理仕様書
 
-- **対象音源**: `GuitarPhys`（`net.puchinya.soraotodsl.guitar-phys`, `v0.1.4`）
+- **対象音源**: `GuitarPhys`（`net.puchinya.soraotodsl.guitar-phys`, `v1.0.0`）
 - **対象実装**: `crates/guitar-phys-core/src/`, `tools/generate_body_irs.py`
 - **関連文書**: [ドキュメント目次](../README.md) / [音源仕様書（ABI・パラメータ・プリセット）](audio-engine-spec.md) / [実装・最適化設計書](../design/dsp-architecture.md)
 
-本書は `GuitarPhys` の物理モデリング・アーキテクチャと、全 DSP モジュールの数理仕様を現行実装（v0.1.4）と厳密に一致する形で定義する。
+本書は `GuitarPhys` の物理モデリング・アーキテクチャと、全 DSP モジュールの数理仕様を現行実装（v1.0.0）と厳密に一致する形で定義する。
 
 ---
 
@@ -26,8 +26,8 @@ flowchart LR
 
     subgraph BRIDGE["3. ブリッジ連成バス (双方向)"]
         WG -->|"bf[s], tap[s]"| SUM["Bridge Sum & Tilt\n(STRING_PAN: +1.0..-1.0)"]
-        WG -->|"bf[s]"| SYMPLP["950 Hz 1-Pole LPF\n(自己帰還除外バス)"]
-        SUM -->|"raw_bridge"| RES["Bidirectional Body Resonators\nHelmholtz A0 (Q=7) + Top T(1,1) (Q=9)"]
+        WG -->|"bf[s]"| SYMPLP["65 Hz HPF .. 1750 Hz LPF\n(自己帰還除外バス)"]
+        SUM -->|"raw_bridge"| RES["Bidirectional Body Resonators\nHelmholtz A0 (Q=7) + T(1,1) (Q=9) + B1 (Q=8.5)"]
         SYMPLP -->|"symp_drive[s]"| WG
         RES -->|"負帰還インピーダンス負荷"| WG
     end
@@ -41,8 +41,8 @@ flowchart LR
 
     subgraph DYN["5. 出力ダイナミクス"]
         DC --> GAIN["Master Gain\n(80 Hz 平滑化 × 0.84)"]
-        GAIN --> OPT["Stereo-Linked True-RMS\nOptical Leveler (28ms RMS)"]
-        OPT --> PK["Peak Limiter (0.63)\n+ C1 Soft Ceiling (0.82..0.96)"]
+        GAIN --> OPT["Stereo-Linked True-RMS\nOptical Leveler (28ms, 130Hz SC-HPF)"]
+        OPT --> PK["Peak Limiter (0.60, 0.085ms)\n+ C1 Soft Ceiling (0.82..0.96)"]
         PK --> OUT["Stereo Out (L, R)"]
     end
 ```
@@ -135,9 +135,10 @@ flowchart LR
    内部線形ピッチ $p[n]$（MIDI セミトーン）が目標ピッチへ向かって移動中、フレット付きギター特有の「整数フレット近傍での滞留とフレット間での素早い移動」を次の $C^\infty$ 写像で表現する（`Slide`: $\alpha = 0.54$、所要 $52\,\text{ms}$；`Gliss`: $\alpha = 0.36$、所要 $85\,\text{ms}$）。
    $$p_{\text{slide}}[n] = p[n] - \frac{\alpha \cdot \mathrm{fade}[n]}{2\pi}\sin\!\bigl(2\pi p[n]\bigr), \qquad \mathrm{fade}[n] = \mathrm{clamp}\!\bigl(2|p_{\text{target}} - p[n]|,\, 0,\, 1\bigr)$$
 
-2. **リップルフリー張力ピッチグライド**  
-   瞬時振幅 $A[n] = |y[n]| + |x[n]|$ を 2 段カスケード $6.5\,\text{Hz}$ 1 次 LPF（時定数 $24\,\text{ms} \times 24\,\text{ms}$）で平滑化したエンベロープ $E[n]$ により、$2 f_0$ 周期リップル由来の FM バズを排除しつつ強奏時の張力上昇ピッチ沈み込みを算出する。
-   $$\Delta_{\text{glide}}[n] = \mathrm{clamp}\!\bigl(22.0\, E[n]\, p_{\text{glide}}\, \Delta_{\max},\; 0,\; \Delta_{\max}\bigr) \quad [\text{cent}]$$
+2. **リップルフリー 2 乗張力ピッチグライド（$t=0$ 即時ピーク単調緩和）**  
+   発音瞬間に $(A/L)^2$ 相当の初期エネルギー $E_0 = \mathrm{clamp}(0.34\, g_{\text{vel}}^2,\, 0,\, 0.85)$ をプリロードしたうえで、瞬時 2 乗エネルギー $E_{\text{inst}}[n] = \min(y^2[n] + x^2[n],\, 2.5)$ を 2 段カスケード $6.5\,\text{Hz}$ 1 次 LPF で平滑化した $E_2[n]$ により、$2 f_0$ リップル由来 FM バズを排除しつつ離弦直後から単調緩和する張力グライドを算出する（$s_L = \mathrm{clamp}(2^{\text{fret}/12},\, 1.0,\, 1.8)$）。
+   $$\Delta_{\text{glide}}[n] = \mathrm{clamp}\!\bigl(34.0\, E_2[n]\, p_{\text{glide}}\, \Delta_{\max}\, s_L,\; 0,\; \Delta_{\max}\bigr) \quad [\text{cent}]$$
+   またパームミュート時はブリッジ際境界剛性変化による微小ピッチ上昇 $\Delta_{\text{pm}}[n] = \mathrm{pm}_{\text{smooth}}[n]\,(4.2 + 3.6 w_{\text{wound}})$（cent）を加算する。
 
 3. **総合ピッチと垂直偏波 $y$・水平偏波 $x$ の基本周波数**
    $$p_{\text{total}}[n] = \mathrm{clamp}\!\left(p_{\text{slide}}[n] + b[n] + v[n] + \frac{\Delta_{\text{drift}} + \Delta_{\text{glide}}[n]}{100},\; 26,\; 112\right)$$
@@ -162,8 +163,8 @@ $$c_0(\mu) = -\frac{\mu(\mu-1)(\mu-2)}{6}, \quad c_1(\mu) = \frac{(\mu+1)(\mu-1)
 1. **広帯域 1 周回放射ゲイン（$T_{60}$ 変換）**
    $$g_{y/x} = \mathrm{clamp}\!\left(\exp\!\left(-\frac{\ln 1000}{\max(T_{60,y/x} f_{0,y/x},\, 0.5)}\right),\; 0.15,\; g_{\max,y/x}\right)$$
    ここで $\ln 1000 \approx 6.907755$、$g_{\max,y} = 0.9997$、$g_{\max,x} = 0.9998$。ステップ音切れを防ぐため、$g_{y/x}$ および高域損失係数 $h_{y/x}$ は約 $3.8\,\text{ms}$（$42\,\text{Hz}$ 1 次 LPF）で平滑化される。また、開放弦（ボーンナット: 高域吸収係数 `0.94`, 損失係数 `0.96`）と押弦（金属フレット＋指先肉: 高域吸収係数 `1.03..1.21`, 損失係数 `1.02 + 0.01·fret`）の減衰差を反映する。
-2. **2 段カスケード 1 次ローパスフィルタ**（各段係数 $h_s \in [0.006, 0.44]$）
-   $$H_{\text{LP}}(z) = \left(\frac{1 - h_s}{1 - h_s z^{-1}}\right)^2, \qquad \tau_{\text{lp}} = \frac{2 h_s}{1 - h_s}$$
+2. **2 段カスケード 1 次ローパスフィルタ**（各段係数 $h_s \in [0.006, 0.44]$、基音角周波数 $\omega_0 = 2\pi f_{0,y}/f_s$ における厳密位相遅延補償）
+   $$H_{\text{LP}}(z) = \left(\frac{1 - h_s}{1 - h_s z^{-1}}\right)^2, \qquad \tau_{\text{lp}}(\omega_0) = \frac{2}{\omega_0}\arctan\!\left(\frac{h_s \sin\omega_0}{1 - h_s \cos\omega_0}\right)$$
 3. **対称 3 タップ $f^2$ 内部摩擦 FIR フィルタ**  
    サンプルレート比 $s_{\text{fric}} = \mathrm{clamp}\!\bigl((f_s / 48000)^2,\, 0.25,\, 4.0\bigr)$ を乗じた係数 $\alpha_{\text{fric}} \in [0.003, 0.15]$ により、任意のサンプルレートで物理的な $\propto f^2$ 高域ロールオフと厳密 $1.0$ サンプルの直線位相遅延を両立する。
    $$H_{\text{fric}}(z) = \alpha_{\text{fric}} + (1 - 2\alpha_{\text{fric}}) z^{-1} + \alpha_{\text{fric}} z^{-2}$$
@@ -174,7 +175,7 @@ $$c_0(\mu) = -\frac{\mu(\mu-1)(\mu-2)}{6}, \quad c_1(\mu) = \frac{(\mu+1)(\mu-1)
 $$f_k = k f_0 \sqrt{1 + B k^2}$$
 は有効弦長短縮則 $B \propto 1 / L^2$ に従い、フレット番号に対して $s_{\text{fret}} = \mathrm{clamp}(2^{\text{fret}/7.5},\, 1.0,\, 3.2)$ でスケールする。分散係数
 $$c = -\mathrm{clamp}\!\bigl(1050\, B\, p_{\text{inharm}}\, s_{\text{fret}}\, s_{\text{alloy}},\; 0,\; 0.24\bigr), \qquad r_2 = \mathrm{clamp}\!\bigl(1.15(-c),\; 0,\; 0.30\bigr)$$
-を用い、**1 次オールパス 2 段**と**低域極（$f_p = 480\,\text{Hz}$, $\theta_p = 2\pi f_p / f_s$）を持つ 2 次バイカッドオールパス 1 段**を直列接続する。
+を用い、**1 次オールパス 2 段**と**基音追従極（$f_p = \mathrm{clamp}(2.6\, f_{0,y},\, 220,\, 0.22 f_s)$, $\theta_p = 2\pi f_p / f_s$）を持つ 2 次バイカッドオールパス 1 段**を直列接続する。
 $$H_{\text{AP1}}(z) = \frac{c + z^{-1}}{1 + c z^{-1}}, \qquad H_{\text{AP2}}(z) = \frac{a_2 + a_1 z^{-1} + z^{-2}}{1 + a_1 z^{-1} + a_2 z^{-2}} \quad \bigl(a_1 = -2 r_2 \cos\theta_p,\; a_2 = r_2^2\bigr)$$
 基音角周波数 $\omega_0 = 2\pi f_{0,y} / f_s$ における厳密位相遅延は次の通りであり、総遅延 $D_{y/x}$ から差し引くことで全音域サブセントの音程精度を保証する。
 $$\tau_{\text{ap1}}(\omega_0) = 1 - \frac{2}{\omega_0}\arctan\!\left(\frac{c\sin\omega_0}{1 + c\cos\omega_0}\right)$$
@@ -227,21 +228,21 @@ $$y_{\text{next}}[n] = \mathrm{guard}\!\bigl(y_{\text{rot}}[n] + e_y[n] + 0.75\,
    $$F_s[n] = F_{\text{raw}}[n] + y_{\text{tail}}[n] + y_{\text{squeak}}[n] + y_{\text{buzz}}[n] + y_{\text{air}}[n] + y_{\text{lift}}[n]$$
 
 3. **フレットビビり・スイープ 2 フォルマント指擦れ・離弦パフ**
-   - **フレットビビり（$C^1$ 2 次立ち上がり）**: 垂直変位 $-y[n]$ がクリアランス $d_{\text{clear}} = \mathrm{clamp}(1.36 - 0.92 p_{\text{buzz}} - 0.06 w_{\text{wound}},\, 0.36,\, 1.38)$ を超過したときのみ $e_{\text{target}} \propto \max(0, -y[n] - d_{\text{clear}})^2$ でエンベロープを駆動し、弦別中心周波数 $f_{\text{bz}} = 2200 + 160(5 - s)\,\text{Hz}$ ($Q=3.8$) の 2 極共振器で金属接触バーストを生成する。
-   - **スイープ 2 フォルマント指擦れ**: 巻弦のスライド／大移動／離弦時に $f_1 \approx 0.70 f_{\text{sq}}$ ($Q_1 \approx 0.48 Q_{\text{sq}}$) と $f_2 \approx 1.14 f_{\text{sq}}$ ($Q_2 \approx 0.54 Q_{\text{sq}}$) の並列 2 極共振器を駆動。スライド方向・速度に応じた周波数スイープ $w(1 + \sigma)$ を 2 次テイラー近似 $\cos(w + \Delta w) \approx \cos w \cdot (1 - \frac{1}{2}\Delta w^2) - \sin w \cdot \Delta w$ により毎サンプル三角関数ゼロで計算する。
-   - **コードチェンジ離弦パフ**: 押弦ノート解放時に開放弦基音＋第 2 倍音を帯びた $14\,\text{ms}$ の $\sin^2(\pi u)$ 窓付き信号（$880\,\text{Hz}$ LPF 経由）を微弱出力する。
+   - **フレットビビり（ウェーブガイド内 $C^1$ 片側ソフト反射＋$f_0$ 同期共振器）**: 垂直変位 $-y[n]$ がクリアランス $d_{\text{clear}} = \mathrm{clamp}(1.36 - 0.92 p_{\text{buzz}} - 0.06 w_{\text{wound}},\, 0.36,\, 1.38)$ を超過したときのみ、ループ内へ片側反射 $\min(0.32\,\text{excess}^2 p_{\text{buzz}},\, 0.12)$ を戻しつつ、$e_{\text{target}} \propto \text{excess}^2$ で弦別中心周波数 $f_{\text{bz}} = 2200 + 160(5 - s)\,\text{Hz}$ ($Q=3.8$) の 2 極共振器を駆動する。
+   - **スイープ 2 フォルマント指擦れ（スティック・スリップ変調付き）**: 巻弦のスライド／大移動／離弦時に $f_1 \approx 0.70 f_{\text{sq}}$ ($Q_1 \approx 0.48 Q_{\text{sq}}$) と $f_2 \approx 1.14 f_{\text{sq}}$ ($Q_2 \approx 0.54 Q_{\text{sq}}$) の並列 2 極共振器を $165\,\text{Hz}$ 帯スティック・スリップ変調（$0.72 + 0.28\sin\phi_{\text{ss}}$）付きで駆動する。
+   - **コードチェンジ離弦パフ**: 押弦ノート解放時に **開放弦ピッチ（カポ込み）** の基音＋第 2 倍音を帯びた $14\,\text{ms}$ の $\sin^2(\pi u)$ 窓付き信号（$880\,\text{Hz}$ LPF 経由）を微弱出力する。
 
 ---
 
 ## 4. ブリッジ連成・ボディ共鳴・空間処理の数理仕様
 
-### 4.1 弦間ブリッジ共鳴 ＆ 双方向 A0 / T(1,1) ボディ連成 (`lib.rs`)
+### 4.1 弦間ブリッジ共鳴 ＆ 双方向 A0 / T(1,1) / B1 ボディ連成 (`lib.rs`)
 
-各弦 $s \in \{0,\dots,5\}$ の出力 $F_s[n]$ を $950\,\text{Hz}$ 1 次 LPF で平滑化した $\tilde{F}_s[n]$ の総和から **自弦成分を除外** することで自己発振を物理的に遮断する。同時に総ブリッジ力 $F_{\text{sum}}[n-1] = \sum_{j=0}^{5} F_j[n-1]$ で 2 本のユニティピーク 2 極バンドパス共振器（Helmholtz A0: $Q_0=7$、トップ板 T(1,1): $Q_1=9$）を駆動し、**パッシブ符号（負帰還インピーダンス負荷）** で各弦へ帰還する。
+各弦 $s \in \{0,\dots,5\}$ の出力 $F_s[n]$ を帯域制限（`65 Hz HPF .. 1750 Hz LPF`）した総和から **自弦成分を除外** することで自己発振を物理的に遮断しつつ高次倍音の開放弦ハローを実現する。同時に総ブリッジ力 $F_{\text{sum}}[n-1] = \sum_{j=0}^{5} F_j[n-1]$ で 3 本のユニティピーク 2 極バンドパス共振器（Helmholtz A0: $Q_0=7$、トップ板 T(1,1): $Q_1=9$、裏板 B1: $Q_2=8.5$；周波数は Body IR および `body_size` ワープ率 $1 + 0.16(0.56 - s_{\text{body}})$ と完全統一）を駆動し、**パッシブ符号（負帰還インピーダンス負荷）** で各弦へ帰還する。
 
-$$H_m(z) = \frac{\frac{1 - r_m^2}{2}\,(1 - z^{-2})}{1 - 2 r_m \cos(\omega_m) z^{-1} + r_m^2 z^{-2}}, \qquad r_m = \exp\!\left(-\frac{\pi f_m}{Q_m f_s}\right), \quad m \in \{A_0, T(1,1)\}$$
+$$H_m(z) = \frac{\frac{1 - r_m^2}{2}\,(1 - z^{-2})}{1 - 2 r_m \cos(\omega_m) z^{-1} + r_m^2 z^{-2}}, \qquad r_m = \exp\!\left(-\frac{\pi f_m}{Q_m f_s}\right), \quad m \in \{A_0, T(1,1), B_1\}$$
 
-$$u_{\text{symp},s}[n] = g_{\text{symp}} \sum_{j \neq s} \tilde{F}_j[n-1] - Y_{\text{bridge},s} \cdot \mathrm{clamp}\!\Bigl(g_{\text{fb}}\bigl(0.56\, y_{A0}[n] + 0.44\, y_{T1}[n]\bigr),\; -0.045,\; 0.045\Bigr)$$
+$$u_{\text{symp},s}[n] = g_{\text{symp}} \sum_{j \neq s} \tilde{F}_j[n-1] - Y_{\text{bridge},s} \cdot \mathrm{clamp}\!\Bigl(g_{\text{fb}}\bigl(0.48\, y_{A0}[n] + 0.36\, y_{T1}[n] + 0.16\, y_{B1}[n]\bigr),\; -0.045,\; 0.045\Bigr)$$
 
 また、ブリッジサドル上の物理的な弦配置（1 弦高音側 $+1.0$ 〜 6 弦低音側 $-1.0$、`STRING_PAN = [+1.0, +0.6, +0.2, -0.2, -0.6, -1.0]`）に基づく空間チルト成分
 $$F_{\text{tilt}}[n] = \sum_{s=0}^{5} \mathrm{pan}_s \cdot F_s[n]$$
@@ -286,12 +287,12 @@ $$F_{\text{tilt}}[n] = \sum_{s=0}^{5} \mathrm{pan}_s \cdot F_s[n]$$
 
 2. **周波数依存デュアルマイク・M/S・ボディ EQ**  
    サウンドホール側（L: 重み $1.15 - 0.35 m_b$）へ $185\,\text{Hz}$ 近接効果ローシェルフ $m_L^{\text{prox}} = m_L + 0.22(1 - m_b)\,\mathrm{LPF}_{185}(m_L)$ を適用。さらに $260\,\text{Hz}$ クロスオーバーで低域（モノ位相完全整合）と高域を分離し、高域のみに `stereo_width` 連動の微小 ITD（スパン $0.12 + 0.22 w_{\text{st}}\,\text{ms}$）を付与する。  
-   続いて M/S 幅調整（$M = \frac{1}{2}(m_L + m_R)$, $S = \frac{1}{2}(m_L - m_R)(0.20 + 1.25 w_{\text{st}})$）、弦別チルト $\pm 0.085 w_{\text{st}} F_{\text{tilt}}$、ダイレクトサドル成分混合、Helmholtz A0 ピーキング・バイカッド（$Q=3.2$, $\pm 4.2\,\text{dB}$）、および $2.1\,\text{kHz}$ 1 次ハイシェルフを通過する。
+   続いて M/S 幅調整（$M = \frac{1}{2}(m_L + m_R)$, $S = \frac{1}{2}(m_L - m_R)(0.20 + 1.25 w_{\text{st}})$）、木質帯域整形（$240\,\text{Hz}\text{–}3.4\,\text{kHz}$）済の弦別チルト $\pm 0.085 w_{\text{st}} \tilde{F}_{\text{tilt}}$、水平偏波（$x$）ブリッジ・ロッキング T(2,1) クロスダイポール放射（L: $+0.065 w_{\text{st}} y_{\text{rock}}$, R: $-0.053 w_{\text{st}} y_{\text{rock}}$）、専用サウンドボード打撃／ゴルペ共振（A0＋表板）、96 kHz 以上時の低域 A0/T(1,1) テイル延長、ダイレクトサドル成分混合、モデル別 A0 ピーキング・バイカッド（$Q=3.2$, $\pm 4.2\,\text{dB}$）、および $2.1\,\text{kHz}$ 1 次ハイシェルフを通過する。
 
-3. **3 段 Schroeder ディフューザ ＋ コムレス ER ＋ 変調 8ch Hadamard FDN**  
+3. **3 段 Schroeder ディフューザ ＋ ハイブリッド ER ＋ Jot 吸収フィルタ付き変調 8ch Hadamard FDN**  
    $130\,\text{Hz}$ HPF と吸音 LPF を通過した信号を 3 段オールパスディフューザ（$3.11 / 5.37 / 7.89\,\text{ms} \times s_{\text{delay}}$、フィードバック係数 $g = 0.56, 0.52, 0.48$）へ入力する。
    $$H_{\text{diff},i}(z) = \frac{g_i + z^{-L_i}}{1 + g_i z^{-L_i}}$$
-   拡散後信号から $2.2\,\text{kHz}$ LPF 経由の 4 タップ非対称ブース ER（L: $6.81, 11.29, 15.73, 21.41\,\text{ms}$、R: $7.93, 12.61, 17.23, 22.97\,\text{ms}$）を取り出すとともに、8 本の素数長遅延線（$15.53\text{–}44.21\,\text{ms} \times s_{\text{delay}}$、0.19–0.53 Hz の 8 相正弦波遅延変調 $\pm 4$ サンプル付き）と木質吸音 LPF、直交 $8\times 8$ Walsh-Hadamard 行列 $\mathbf{M} = \frac{1}{\sqrt{8}}\mathbf{H}_8$ による FDN で残響を生成する。
+   ディフューザ前段（28%）と後段（72%）を混合したハイブリッド信号から $2.2\,\text{kHz}$ LPF 経由の 4 タップ非対称ブース ER（L: $6.81, 11.29, 15.73, 21.41\,\text{ms}$、R: $7.93, 12.61, 17.23, 22.97\,\text{ms}$）を取り出すとともに、8 本の素数長遅延線（$15.53\text{–}44.21\,\text{ms} \times s_{\text{delay}}$、0.19–0.53 Hz の 8 相正弦波遅延変調 $\pm 4$ サンプル付き）と **Jot 方式の遅延線長比例 2 バンド吸音フィルタ**（各遅延線 $d_k$ ごとに低域 $T_{60,\text{room}}$ と高域 $T_{60,\text{high}} = (0.28 + 0.14 r_{\text{sz}}) T_{60,\text{room}}$ へ一致する 1 次吸音極 $b_k$）、直交 $8\times 8$ Walsh-Hadamard 行列 $\mathbf{M} = \frac{1}{\sqrt{8}}\mathbf{H}_8$ による FDN、および全 8ch 直交ステレオ出力タップ（$r_L = \frac{1}{2}(m_1 + m_2 + m_5 - m_6)$, $r_R = \frac{1}{2}(m_1 - m_2 - m_5 - m_6)$）で残響を生成する。
    $$s_{\text{delay}} = 0.70 + 0.62\, r_{\text{sz}}, \qquad T_{60,\text{room}} = 0.19 + 0.24\, r_{\text{sz}} + 0.52\, r_{\text{sz}}^2 \;\text{[s]}$$
    $$g_k = \mathrm{clamp}\!\left(\exp\!\left(-\frac{6.907755\, d_k}{T_{60,\text{room}} f_s}\right),\; 0.15,\; 0.90\right), \qquad \mathbf{m}[n] = \frac{1}{\sqrt{8}}\mathbf{H}_8 \bigl(\mathbf{g} \odot \mathbf{y}_{\text{lp}}[n]\bigr)$$
    最終的に $18\,\text{Hz}$ 1 次 DC ブロッカ $H_{\text{DC}}(z) = \frac{1 - z^{-1}}{1 - r_{\text{dc}} z^{-1}}$（$r_{\text{dc}} = e^{-2\pi \cdot 18 / f_s}$）を通過する。
@@ -302,12 +303,12 @@ $$F_{\text{tilt}}[n] = \sum_{s=0}^{5} \mathrm{pan}_s \cdot F_s[n]$$
 
 ### 5.1 出力ダイナミクス (`lib.rs`)
 
-1. **ステレオリンク True-RMS オプティカルレベラー**  
-   ドライブ $d_{L/R}[n] = 0.84\, g_{\text{master}}[n]\, y_{L/R}[n]$ に対し、両チャネル最大瞬時電力 $p[n] = \max(d_L^2[n], d_R^2[n])$ を $28\,\text{ms}$ 時定数で積分した $E_{\text{rms}}[n]$ から、閾値 $\theta_{\text{rms}} = 0.095$（$-20.4\,\text{dBFS}$）超過時のみパワー領域で滑らかにゲインを低減し（$18\,\text{ms}$ アタック / $220\,\text{ms}$ リリース）、メイクアップゲイン `1.15x` を掛ける。
+1. **ステレオリンク True-RMS オプティカルレベラー（130 Hz サイドチェイン HPF 付き）**  
+   ドライブ $d_{L/R}[n] = 0.84\, g_{\text{master}}[n]\, y_{L/R}[n]$ に対し、130 Hz サイドチェイン HPF 通過成分（68% HPF + 32% フルバンド）$s_{L/R}[n] = d_{L/R}[n] - 0.68\,\mathrm{LPF}_{130}(d_{L/R})[n]$ から両チャネル最大瞬時電力 $p[n] = \max(s_L^2[n], s_R^2[n])$ を $28\,\text{ms}$ 時定数で積分した $E_{\text{rms}}[n]$ により、低音 E2 / A0 胴鳴りによる高音弦ポンピングを防止しつつ閾値 $\theta_{\text{rms}} = 0.095$（$-20.4\,\text{dBFS}$）超過時のみパワー領域で滑らかにゲインを低減する（$18\,\text{ms}$ アタック / $220\,\text{ms}$ リリース、メイクアップ `1.15x`）。
    $$G_{\text{target}}[n] = \begin{cases} 1, & E_{\text{rms}}[n] \le \theta_{\text{rms}}^2 \\[6pt] \mathrm{clamp}\!\left(\dfrac{1}{1 + 0.32\left(E_{\text{rms}}[n]/\theta_{\text{rms}}^2 - 1\right)},\; 0.45,\; 1.0\right), & E_{\text{rms}}[n] > \theta_{\text{rms}}^2 \end{cases}$$
 
 2. **透明ピークリミッタ ＆ $C^1$ 連続緊急ソフトシーリング**  
-   メイクアップ後信号の瞬時ピーク $\max(|m_L|, |m_R|)$ を瞬時捕捉・$180\,\text{ms}$ リリースで追跡し、閾値 $\theta_{\text{pk}} = 0.63$ 超過時に $G_{\text{pk}} = \mathrm{clamp}(\theta_{\text{pk}} / P_{\text{env}},\, 0.35,\, 1.0)$ を $0.12\,\text{ms}$ アタック / $180\,\text{ms}$ リリースで適用する。最終段に $T = 0.82$, $C = 0.96$ の $C^1$ 連続ソフトシーリングを配置し、通常・強奏域では完全線形を維持しつつ緊急クリップを防ぐ。
+   メイクアップ後信号の瞬時ピーク $\max(|m_L|, |m_R|)$ を瞬時捕捉・$180\,\text{ms}$ リリースで追跡し、閾値 $\theta_{\text{pk}} = 0.60$ 超過時に $G_{\text{pk}} = \mathrm{clamp}(\theta_{\text{pk}} / P_{\text{env}},\, 0.35,\, 1.0)$ を $0.085\,\text{ms}$ アタック / $180\,\text{ms}$ リリースで適用する。最終段に $T = 0.82$, $C = 0.96$ の $C^1$ 連続ソフトシーリングを配置し、通常・強奏域では完全線形を維持しつつ緊急クリップを防ぐ。
    $$y_{\text{out}}(x) = \begin{cases} x, & |x| \le T \\[6pt] \mathrm{sgn}(x)\left(T + (C - T)\tanh\!\left(\dfrac{|x| - T}{C - T}\right)\right), & |x| > T \end{cases}$$
 
 ### 5.2 ヒューマン・ストローク物理モデル (`strum.rs`)

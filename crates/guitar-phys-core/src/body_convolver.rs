@@ -95,6 +95,43 @@ pub struct BodyConvolver {
 
     // Active back & side tonewood material (selects dedicated Rosewood vs Mahogany 6144-tap Body IR)
     body_wood: BodyWood,
+    base_a0_hz: f32,
+    base_t1_hz: f32,
+    base_dip_hz: f32,
+
+    // Horizontal (x-polarization) bridge-rocking dipole resonator (T(2,1)/T(1,2) wood radiation)
+    rock_g: f32,
+    rock_a1: f32,
+    rock_a2: f32,
+    rock_x1: f32,
+    rock_x2: f32,
+    rock_y1: f32,
+    rock_y2: f32,
+
+    // Wooden spectral shaper for per-string bridge_tilt (240 Hz HPF .. 3.4 kHz LPF -> zero raw piezo grit)
+    tilt_hp_a: f32,
+    tilt_lp_a: f32,
+    tilt_hp_st: f32,
+    tilt_lp_st: f32,
+
+    // Dedicated soundboard direct-tap / golpe modal path (A0 air thump + top-plate knock)
+    golpe_g: [f32; 2],
+    golpe_a1: [f32; 2],
+    golpe_a2: [f32; 2],
+    golpe_x1: [f32; 2],
+    golpe_x2: [f32; 2],
+    golpe_y1: [f32; 2],
+    golpe_y2: [f32; 2],
+
+    // High-SR (>= 96 kHz) low-end body tail extender (zero work & zero coloration at <= 48 kHz)
+    sr_ext_gain: f32,
+    sr_ext_g: [f32; 2],
+    sr_ext_a1: [f32; 2],
+    sr_ext_a2: [f32; 2],
+    sr_ext_x1: [f32; 2],
+    sr_ext_x2: [f32; 2],
+    sr_ext_y1: [f32; 2],
+    sr_ext_y2: [f32; 2],
 
     // Real-time high-shelf brightness tilt state (L/R)
     shelf_a: f32,
@@ -164,7 +201,8 @@ pub struct BodyConvolver {
     fdn_lp: [f32; FDN_CH],
     fdn_mod_phase: [f32; FDN_CH],
     fdn_mod_inc: [f32; FDN_CH],
-    fdn_lp_a: f32,
+    // Jot delay-proportional per-channel 2-band absorption filter poles (aligned 8-ch for SIMD loads)
+    fdn_lp_a: [f32; FDN_CH],
     fdn_in_lp_l: f32,
     fdn_in_lp_r: f32,
     fdn_in_lp_a: f32,
@@ -223,6 +261,35 @@ impl BodyConvolver {
             air_y1_r: 0.0,
             air_y2_r: 0.0,
             body_wood: BodyWood::Rosewood,
+            base_a0_hz: 98.0,
+            base_t1_hz: 192.0,
+            base_dip_hz: 356.0,
+            rock_g: 0.005,
+            rock_a1: -1.98,
+            rock_a2: 0.99,
+            rock_x1: 0.0,
+            rock_x2: 0.0,
+            rock_y1: 0.0,
+            rock_y2: 0.0,
+            tilt_hp_a: 0.969,
+            tilt_lp_a: 0.641,
+            tilt_hp_st: 0.0,
+            tilt_lp_st: 0.0,
+            golpe_g: [0.001, 0.003],
+            golpe_a1: [-1.997, -1.991],
+            golpe_a2: [0.998, 0.994],
+            golpe_x1: [0.0; 2],
+            golpe_x2: [0.0; 2],
+            golpe_y1: [0.0; 2],
+            golpe_y2: [0.0; 2],
+            sr_ext_gain: 0.0,
+            sr_ext_g: [0.0002, 0.0004],
+            sr_ext_a1: [-1.999, -1.998],
+            sr_ext_a2: [0.9996, 0.9992],
+            sr_ext_x1: [0.0; 2],
+            sr_ext_x2: [0.0; 2],
+            sr_ext_y1: [0.0; 2],
+            sr_ext_y2: [0.0; 2],
             shelf_a: 0.72,
             shelf_gain: 0.0,
             shelf_lp_l: 0.0,
@@ -292,7 +359,7 @@ impl BodyConvolver {
             fdn_mod_inc: [
                 0.000025, 0.000030, 0.000036, 0.000042, 0.000048, 0.000054, 0.000060, 0.000068,
             ],
-            fdn_lp_a: 0.82,
+            fdn_lp_a: [0.76, 0.78, 0.80, 0.82, 0.83, 0.85, 0.86, 0.88],
             fdn_in_lp_l: 0.0,
             fdn_in_lp_r: 0.0,
             fdn_in_lp_a: 0.80,
@@ -317,6 +384,20 @@ impl BodyConvolver {
         self.tail_r = [0.0; PART_LEN];
         self.tap_lpf_state = 0.0;
         self.tap_lpf_state2 = 0.0;
+        self.rock_x1 = 0.0;
+        self.rock_x2 = 0.0;
+        self.rock_y1 = 0.0;
+        self.rock_y2 = 0.0;
+        self.tilt_hp_st = 0.0;
+        self.tilt_lp_st = 0.0;
+        self.golpe_x1 = [0.0; 2];
+        self.golpe_x2 = [0.0; 2];
+        self.golpe_y1 = [0.0; 2];
+        self.golpe_y2 = [0.0; 2];
+        self.sr_ext_x1 = [0.0; 2];
+        self.sr_ext_x2 = [0.0; 2];
+        self.sr_ext_y1 = [0.0; 2];
+        self.sr_ext_y2 = [0.0; 2];
         self.air_x1_l = 0.0;
         self.air_x2_l = 0.0;
         self.air_y1_l = 0.0;
@@ -714,14 +795,19 @@ impl BodyConvolver {
         self.body_wood = wood;
     }
 
+    /// Set exact model base modes `[A0, T(1,1), T(2,1)]` in Hz (unified single source of truth with Body IR).
+    pub fn set_base_modes(&mut self, a0_hz: f32, t1_hz: f32, dip_hz: f32) {
+        self.base_a0_hz = clamp(a0_hz, 60.0, 160.0);
+        self.base_t1_hz = clamp(t1_hz, 120.0, 320.0);
+        self.base_dip_hz = clamp(dip_hz, 240.0, 620.0);
+    }
+
     /// Update the Helmholtz A0 air-resonance trim biquad without touching IR or FDN delays.
+    /// Uses the exact unified `size_warp` scale `(0.56 - body_size) * 0.16` and per-model A0 frequency!
     pub fn update_air_filter(&mut self, body_size: f32, air_resonance: f32) {
         let wood_freq_mul = if self.body_wood == BodyWood::Mahogany { 1.032 } else { 1.0 };
-        let air_freq = clamp(
-            100.0 * wood_freq_mul * (1.0 + (0.55 - clamp(body_size, 0.0, 1.0)) * 0.28),
-            65.0,
-            165.0,
-        );
+        let size_warp = 1.0 + (0.56 - clamp(body_size, 0.0, 1.0)) * 0.16;
+        let air_freq = clamp(self.base_a0_hz * wood_freq_mul * size_warp, 60.0, 170.0);
         let air_db = (clamp(air_resonance, 0.0, 1.0) - 0.52) * 8.4;
         let a_lin = exp_f32(air_db * 0.057564627); // 10^(dB/40)
         let w0 = TWO_PI * air_freq / self.sample_rate;
@@ -775,8 +861,60 @@ impl BodyConvolver {
         self.shelf_gain = self.shelf_gain_target;
         self.params_initialized = true;
 
-        // Warm wooden palm/body thump shaper (~390 Hz)
+        // Warm wooden palm/body thump shaper (~390 Hz) + dedicated soundboard golpe & x-rocking dipole
         self.tap_lpf_a = one_pole_coeff(390.0, self.sample_rate);
+        self.tilt_hp_a = one_pole_coeff(240.0, self.sample_rate);
+        self.tilt_lp_a = one_pole_coeff(3400.0, self.sample_rate);
+
+        let is_mh = self.body_wood == BodyWood::Mahogany;
+        let size_warp = 1.0 + (0.56 - clamp(body_size, 0.0, 1.0)) * 0.16;
+        let eff_a0 = clamp(self.base_a0_hz * size_warp * if is_mh { 1.032 } else { 1.0 }, 58.0, 180.0);
+        let eff_t1 = clamp(self.base_t1_hz * size_warp * if is_mh { 1.020 } else { 1.0 }, 115.0, 340.0);
+        let eff_dip = clamp(self.base_dip_hz * size_warp * if is_mh { 1.025 } else { 1.0 }, 220.0, 680.0);
+
+        // Bridge-rocking horizontal (x-polarization) cross-dipole resonator (T(2,1) band, Q = 4.2)
+        {
+            let r = clamp(exp_f32(-core::f32::consts::PI * eff_dip / (4.2 * self.sample_rate)), 0.0, 0.998);
+            self.rock_g = 0.5 * (1.0 - r * r);
+            self.rock_a1 = -2.0 * r * cos_f32(TWO_PI * eff_dip / self.sample_rate);
+            self.rock_a2 = r * r;
+        }
+
+        // Dedicated soundboard direct-tap / golpe modal path (A0 cavity thump + top-plate wood knock)
+        {
+            let g_freqs = [eff_a0, clamp(eff_t1 * 1.18, 150.0, 420.0)];
+            let g_qs = [5.2f32, 4.0f32];
+            for m in 0..2 {
+                let r = clamp(
+                    exp_f32(-core::f32::consts::PI * g_freqs[m] / (g_qs[m] * self.sample_rate)),
+                    0.0,
+                    0.9985,
+                );
+                self.golpe_g[m] = 0.5 * (1.0 - r * r);
+                self.golpe_a1[m] = -2.0 * r * cos_f32(TWO_PI * g_freqs[m] / self.sample_rate);
+                self.golpe_a2[m] = r * r;
+            }
+        }
+
+        // High-SR (>= 96 kHz) low-end body tail extender: compensates 64ms IR truncation above 52 kHz
+        // (strictly 0.0 at 44.1 / 48 kHz -> zero cost & zero coloration at standard SRs!)
+        if self.sample_rate > 52_000.0 {
+            self.sr_ext_gain = clamp((self.sample_rate - 48_000.0) / 48_000.0, 0.0, 1.0) * 0.14;
+            let e_freqs = [eff_a0, eff_t1];
+            let e_qs = if is_mh { [11.5f32, 14.5f32] } else { [14.5f32, 17.5f32] };
+            for m in 0..2 {
+                let r = clamp(
+                    exp_f32(-core::f32::consts::PI * e_freqs[m] / (e_qs[m] * self.sample_rate)),
+                    0.0,
+                    0.9996,
+                );
+                self.sr_ext_g[m] = 0.5 * (1.0 - r * r);
+                self.sr_ext_a1[m] = -2.0 * r * cos_f32(TWO_PI * e_freqs[m] / self.sample_rate);
+                self.sr_ext_a2[m] = r * r;
+            }
+        } else {
+            self.sr_ext_gain = 0.0;
+        }
 
         // Parametric Helmholtz A0 air-cavity trim biquad
         self.update_air_filter(body_size, air_resonance);
@@ -815,16 +953,26 @@ impl BodyConvolver {
             0.01553, 0.01877, 0.02237, 0.02617, 0.03019, 0.03457, 0.03917, 0.04421,
         ];
         let mod_rates_hz: [f32; FDN_CH] = [0.19, 0.23, 0.29, 0.31, 0.37, 0.41, 0.47, 0.53];
+        // Jot delay-proportional 2-band absorption: each delay line d_k gets exact g_dc(d_k, RT60_low)
+        // and 1-pole high-frequency absorption pole b_k matching RT60_high(d_k) = (0.28 + 0.14*rsz) * RT60_low!
+        let rt60_high = rt60_sec * (0.28 + 0.14 * rsz);
         for k in 0..FDN_CH {
             let d = ((base_delays[k] * delay_scale * self.sample_rate) as usize).clamp(64, FDN_BUF_LEN - 16);
             self.fdn_len[k] = d;
             if self.fdn_idx[k] >= d {
                 self.fdn_idx[k] = 0;
             }
-            self.fdn_gain[k] = clamp(exp_f32(-6.907755 * (d as f32) / (rt60_sec * self.sample_rate)), 0.15, 0.90);
+            let g_dc = clamp(exp_f32(-6.907755 * (d as f32) / (rt60_sec * self.sample_rate)), 0.15, 0.90);
+            let g_nyq = clamp(
+                exp_f32(-6.907755 * (d as f32) / (rt60_high * self.sample_rate)),
+                0.015,
+                g_dc * 0.85,
+            );
+            let ratio = clamp(g_nyq / g_dc.max(1e-4), 0.03, 0.86);
+            self.fdn_gain[k] = g_dc;
+            self.fdn_lp_a[k] = clamp((1.0 - ratio) / (1.0 + ratio), 0.18, 0.93);
             self.fdn_mod_inc[k] = TWO_PI * mod_rates_hz[k] / self.sample_rate;
         }
-        self.fdn_lp_a = one_pole_coeff(fdn_damp_hz, self.sample_rate);
         self.fdn_in_lp_a = one_pole_coeff(fdn_damp_hz + 350.0, self.sample_rate);
         self.fdn_hp_a = one_pole_coeff(130.0, self.sample_rate);
     }
@@ -1063,7 +1211,7 @@ impl BodyConvolver {
 
     #[inline]
     pub fn process_sample(&mut self, bridge_force: f32, body_tap: f32) -> (f32, f32) {
-        self.process_sample_stereo(bridge_force, 0.0, body_tap)
+        self.process_sample_full(bridge_force, 0.0, 0.0, body_tap)
     }
 
     /// Process one sample with per-string spatial bridge tilt (`bridge_tilt` > 0 biases treble/12F-mic R,
@@ -1075,7 +1223,21 @@ impl BodyConvolver {
         bridge_tilt: f32,
         body_tap: f32,
     ) -> (f32, f32) {
+        self.process_sample_full(bridge_force, 0.0, bridge_tilt, body_tap)
+    }
+
+    /// Full physical body processing with separated horizontal (`bridge_x`) bridge-rocking dipole radiation,
+    /// wooden-shaped per-string tilt, dedicated soundboard golpe path, and high-SR low-end tail extension.
+    #[inline]
+    pub fn process_sample_full(
+        &mut self,
+        bridge_force: f32,
+        bridge_x: f32,
+        bridge_tilt: f32,
+        body_tap: f32,
+    ) -> (f32, f32) {
         let bf = sanitize(bridge_force);
+        let bx = sanitize(bridge_x);
         let tilt = sanitize(bridge_tilt);
         // Zipper-free per-sample parameter smoothing (~3.5 ms)
         let ps = self.param_slew;
@@ -1089,9 +1251,70 @@ impl BodyConvolver {
             sanitize((1.0 - self.tap_lpf_a) * sanitize(body_tap) + self.tap_lpf_a * self.tap_lpf_state);
         self.tap_lpf_state2 =
             sanitize((1.0 - self.tap_lpf_a) * self.tap_lpf_state + self.tap_lpf_a * self.tap_lpf_state2);
-        let drive = bf * self.body_drive_gain + self.tap_lpf_state2 * 1.90;
+        let tap_in = self.tap_lpf_state2;
+        let drive = bf * self.body_drive_gain + tap_in * 1.15;
 
-        let (ir_l, ir_r) = self.convolve_raw(drive);
+        let (mut ir_l, mut ir_r) = self.convolve_raw(drive);
+
+        // High-SR (>= 96 kHz) low-end A0/T(1,1) modal tail extender (preserves full 128ms wooden bloom!)
+        if self.sr_ext_gain > 1e-4 {
+            let mut ext = 0.0f32;
+            for m in 0..2 {
+                let y = sanitize(
+                    self.sr_ext_g[m] * (drive - self.sr_ext_x2[m])
+                        - self.sr_ext_a1[m] * self.sr_ext_y1[m]
+                        - self.sr_ext_a2[m] * self.sr_ext_y2[m],
+                );
+                self.sr_ext_x2[m] = self.sr_ext_x1[m];
+                self.sr_ext_x1[m] = drive;
+                self.sr_ext_y2[m] = self.sr_ext_y1[m];
+                self.sr_ext_y1[m] = y;
+                ext += y * if m == 0 { 0.55 } else { 0.45 };
+            }
+            let e_add = ext * self.sr_ext_gain;
+            ir_l += e_add;
+            ir_r += e_add * 0.94;
+        }
+
+        // Dedicated soundboard direct-tap / golpe modal path (hollow A0 air thump + top-plate wood knock)
+        let mut golpe_out = 0.0f32;
+        if tap_in.abs() > 1e-6 || self.golpe_y1[0].abs() > 1e-6 || self.golpe_y1[1].abs() > 1e-6 {
+            let y0 = sanitize(
+                self.golpe_g[0] * (tap_in - self.golpe_x2[0])
+                    - self.golpe_a1[0] * self.golpe_y1[0]
+                    - self.golpe_a2[0] * self.golpe_y2[0],
+            );
+            self.golpe_x2[0] = self.golpe_x1[0];
+            self.golpe_x1[0] = tap_in;
+            self.golpe_y2[0] = self.golpe_y1[0];
+            self.golpe_y1[0] = y0;
+
+            let y1 = sanitize(
+                self.golpe_g[1] * (tap_in - self.golpe_x2[1])
+                    - self.golpe_a1[1] * self.golpe_y1[1]
+                    - self.golpe_a2[1] * self.golpe_y2[1],
+            );
+            self.golpe_x2[1] = self.golpe_x1[1];
+            self.golpe_x1[1] = tap_in;
+            self.golpe_y2[1] = self.golpe_y1[1];
+            self.golpe_y1[1] = y1;
+
+            golpe_out = (y0 * 1.35 + y1 * 0.85) * 0.65;
+        }
+        ir_l += golpe_out * 1.04;
+        ir_r += golpe_out * 0.92;
+
+        // Horizontal (x-polarization) bridge-rocking cross-dipole radiation:
+        // Parallel string motion rocks the bridge and radiates asymmetrically into T(2,1)/upper-mid wood bloom.
+        let y_rock = sanitize(
+            self.rock_g * (bx - self.rock_x2)
+                - self.rock_a1 * self.rock_y1
+                - self.rock_a2 * self.rock_y2,
+        );
+        self.rock_x2 = self.rock_x1;
+        self.rock_x1 = bx;
+        self.rock_y2 = self.rock_y1;
+        self.rock_y1 = y_rock;
 
         // Frequency-dependent dual-mic capture model:
         // L = warmer lower-bout/soundhole cardioid condenser (with distance-coupled 185 Hz proximity warmth)
@@ -1133,12 +1356,19 @@ impl BodyConvolver {
         let mic_l = self.itd_lp_l + hf_l_del;
         let mic_r = self.itd_lp_r + hf_r_del;
 
-        // Stereo width via M/S processing + subtle per-string saddle-to-mic stereo separation
+        // Wooden-shaped per-string spatial tilt (240 Hz HPF .. 3.4 kHz LPF -> zero raw piezo grit & zero low-end side cancel)
+        self.tilt_hp_st = sanitize((1.0 - self.tilt_hp_a) * tilt + self.tilt_hp_a * self.tilt_hp_st);
+        let tilt_hp = tilt - self.tilt_hp_st;
+        self.tilt_lp_st = sanitize((1.0 - self.tilt_lp_a) * tilt_hp + self.tilt_lp_a * self.tilt_lp_st);
+        let wood_tilt = self.tilt_lp_st;
+
+        // Stereo width via M/S processing + wooden-shaped per-string separation + x-rocking dipole bloom
         let mid = 0.5 * (mic_l + mic_r);
         let side = 0.5 * (mic_l - mic_r) * (0.20 + 1.25 * self.stereo_width);
-        let str_pan_body = tilt * 0.085 * self.stereo_width;
-        let body_l = mid + side - str_pan_body;
-        let body_r = mid - side + str_pan_body;
+        let str_pan_body = wood_tilt * 0.085 * self.stereo_width;
+        let rock_dip = y_rock * 0.065 * self.stereo_width;
+        let body_l = mid + side - str_pan_body + rock_dip;
+        let body_r = mid - side + str_pan_body - rock_dip * 0.82;
 
         // Blend subtle tactile direct saddle feed with full acoustic body IR (per-string micro-pan on saddle cues)
         let direct_l = (bf - tilt * 0.14 * self.stereo_width) * self.direct_feed_gain;
@@ -1325,9 +1555,11 @@ impl BodyConvolver {
             (out_l, out_r, il, ir)
         };
 
-        // Comb-free post-diffuser Early Reflections (wooden studio booth, 6.8..22.8 ms softened @ ~2.2 kHz)
-        self.er_lp_l = sanitize((1.0 - self.er_lp_a) * in_l + self.er_lp_a * self.er_lp_l);
-        self.er_lp_r = sanitize((1.0 - self.er_lp_a) * in_r + self.er_lp_a * self.er_lp_r);
+        // Hybrid Early Reflections: 28% pre-diffuser crisp wooden booth first bounce + 72% diffused ER
+        let er_src_l = 0.28 * self.fdn_in_lp_l + 0.72 * in_l;
+        let er_src_r = 0.28 * self.fdn_in_lp_r + 0.72 * in_r;
+        self.er_lp_l = sanitize((1.0 - self.er_lp_a) * er_src_l + self.er_lp_a * self.er_lp_l);
+        self.er_lp_r = sanitize((1.0 - self.er_lp_a) * er_src_r + self.er_lp_a * self.er_lp_r);
         let erw = self.er_write;
         self.er_buf_l[erw] = self.er_lp_l;
         self.er_buf_r[erw] = self.er_lp_r;
@@ -1342,17 +1574,15 @@ impl BodyConvolver {
             - 0.24 * self.er_buf_r[erw.wrapping_sub(self.er_taps_r[2]) & er_mask]
             + 0.19 * self.er_buf_l[erw.wrapping_sub(self.er_taps_r[3]) & er_mask];
 
-        // Modulated 8-channel unitary Hadamard FDN read & update (2x f32x4 SIMD on WASM):
+        // Modulated 8-channel unitary Hadamard FDN with Jot delay-proportional 2-band absorption & full 8ch output:
         let (room_l, room_r) = {
             const INV_SQRT8: f32 = 0.35355339;
-            const INV_SQRT2: f32 = 0.70710678;
             #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
             {
                 let two_pi = f32x4_splat(TWO_PI);
                 let five = f32x4_splat(5.0);
                 let four = f32x4_splat(4.0);
-                let lp_a = f32x4_splat(self.fdn_lp_a);
-                let lp_b = f32x4_splat(1.0 - self.fdn_lp_a);
+                let one = f32x4_splat(1.0);
 
                 #[inline]
                 fn fdn_read_pair(buf: &[f32; FDN_BUF_LEN], w_idx: usize, len: usize, m: usize) -> (f32, f32) {
@@ -1391,8 +1621,10 @@ impl BodyConvolver {
                 let (a3, b3) = fdn_read_pair(&self.fdn_buf[3], self.fdn_idx[3], self.fdn_len[3], i32x4_extract_lane::<3>(mi0) as usize);
                 let vs0 = f32x4(a0, a1, a2, a3);
                 let raw0 = f32x4_add(vs0, f32x4_mul(f32x4_sub(f32x4(b0, b1, b2, b3), vs0), mf0));
+                let lp_a0 = unsafe { v128_load(self.fdn_lp_a.as_ptr() as *const v128) };
+                let lp_b0 = f32x4_sub(one, lp_a0);
                 let prev_lp0 = unsafe { v128_load(self.fdn_lp.as_ptr() as *const v128) };
-                let lp0 = sanitize_f32x4(f32x4_add(f32x4_mul(lp_b, raw0), f32x4_mul(lp_a, prev_lp0)));
+                let lp0 = sanitize_f32x4(f32x4_add(f32x4_mul(lp_b0, raw0), f32x4_mul(lp_a0, prev_lp0)));
                 unsafe { v128_store(self.fdn_lp.as_mut_ptr() as *mut v128, lp0); }
                 let vy0 = f32x4_mul(lp0, unsafe { v128_load(self.fdn_gain.as_ptr() as *const v128) });
 
@@ -1415,8 +1647,10 @@ impl BodyConvolver {
                 let (a7, b7) = fdn_read_pair(&self.fdn_buf[7], self.fdn_idx[7], self.fdn_len[7], i32x4_extract_lane::<3>(mi1) as usize);
                 let vs1 = f32x4(a4, a5, a6, a7);
                 let raw1 = f32x4_add(vs1, f32x4_mul(f32x4_sub(f32x4(b4, b5, b6, b7), vs1), mf1));
+                let lp_a1 = unsafe { v128_load(self.fdn_lp_a.as_ptr().add(4) as *const v128) };
+                let lp_b1 = f32x4_sub(one, lp_a1);
                 let prev_lp1 = unsafe { v128_load(self.fdn_lp.as_ptr().add(4) as *const v128) };
-                let lp1 = sanitize_f32x4(f32x4_add(f32x4_mul(lp_b, raw1), f32x4_mul(lp_a, prev_lp1)));
+                let lp1 = sanitize_f32x4(f32x4_add(f32x4_mul(lp_b1, raw1), f32x4_mul(lp_a1, prev_lp1)));
                 unsafe { v128_store(self.fdn_lp.as_mut_ptr().add(4) as *mut v128, lp1); }
                 let vy1 = f32x4_mul(lp1, unsafe { v128_load(self.fdn_gain.as_ptr().add(4) as *const v128) });
 
@@ -1448,8 +1682,13 @@ impl BodyConvolver {
                     self.fdn_idx[k] = if idx + 1 >= self.fdn_len[k] { 0 } else { idx + 1 };
                 }
 
-                let rl = INV_SQRT2 * (f32x4_extract_lane::<1>(vm0) + f32x4_extract_lane::<1>(vm1));
-                let rr = INV_SQRT2 * (f32x4_extract_lane::<2>(vm0) + f32x4_extract_lane::<2>(vm1));
+                // Orthogonal full-8ch stereo output tap: pulls equally from all 8 delay lines (2x echo density!)
+                let m1 = f32x4_extract_lane::<1>(vm0);
+                let m2 = f32x4_extract_lane::<2>(vm0);
+                let m5 = f32x4_extract_lane::<1>(vm1);
+                let m6 = f32x4_extract_lane::<2>(vm1);
+                let rl = 0.5 * (m1 + m2 + m5 - m6);
+                let rr = 0.5 * (m1 - m2 - m5 - m6);
                 (rl, rr)
             }
             #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
@@ -1469,7 +1708,8 @@ impl BodyConvolver {
                     let r0 = if sum >= len { sum - len } else { sum };
                     let r1 = if r0 + 1 >= len { 0 } else { r0 + 1 };
                     let raw = self.fdn_buf[k][r0] * (1.0 - m_frac) + self.fdn_buf[k][r1] * m_frac;
-                    self.fdn_lp[k] = sanitize((1.0 - self.fdn_lp_a) * raw + self.fdn_lp_a * self.fdn_lp[k]);
+                    let a_k = self.fdn_lp_a[k];
+                    self.fdn_lp[k] = sanitize((1.0 - a_k) * raw + a_k * self.fdn_lp[k]);
                     y[k] = self.fdn_lp[k] * self.fdn_gain[k];
                 }
                 // Exact unitary 8x8 Walsh-Hadamard feedback mix
@@ -1506,7 +1746,8 @@ impl BodyConvolver {
                     self.fdn_buf[k][idx] = sanitize(feeds[k]);
                     self.fdn_idx[k] = if idx + 1 >= self.fdn_len[k] { 0 } else { idx + 1 };
                 }
-                (INV_SQRT2 * (m[1] + m[5]), INV_SQRT2 * (m[2] + m[6]))
+                // Orthogonal full-8ch stereo output tap: pulls equally from all 8 delay lines (2x echo density!)
+                (0.5 * (m[1] + m[2] + m[5] - m[6]), 0.5 * (m[1] - m[2] - m[5] - m[6]))
             }
         };
         // Independent studio room ambience wet gain (diffused booth ER + 8ch Hadamard FDN)
