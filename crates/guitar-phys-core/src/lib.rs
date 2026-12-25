@@ -745,7 +745,7 @@ impl GuitarEngine {
         const RMS_THRESH_SQ: f32 = 0.11 * 0.11;
         // Transparent peak-limiter knee (instant peak capture + single-stage 0.12 ms smooth attack /
         // 180 ms slow release -> zero transient soft_ceil clipping AND zero bass-cycle IM buzz!)
-        const PEAK_THRESH: f32 = 0.66;
+        const PEAK_THRESH: f32 = 0.61;
         // Wide smooth C1-continuous emergency safety ceiling (never engages on normal or ff acoustic playing)
         const SOFT_KNEE_T: f32 = 0.82;
         const SOFT_KNEE_CEIL: f32 = 0.96;
@@ -914,6 +914,11 @@ mod tests {
         PROFILE_NYLON_CLASSICAL, PROFILE_STEEL_BRIGHT_PICK, PROFILE_STEEL_FINGERSTYLE,
     };
 
+    #[inline(never)]
+    fn new_boxed_engine(profile: &'static GuitarProfile) -> Box<GuitarEngine> {
+        Box::new(GuitarEngine::new(profile))
+    }
+
     fn render_single_note(
         profile: &'static GuitarProfile,
         pitch: f32,
@@ -922,7 +927,7 @@ mod tests {
         art: Articulation,
         samples: usize,
     ) -> (Vec<f32>, Vec<f32>) {
-        let mut eng = GuitarEngine::new(profile);
+        let mut eng = new_boxed_engine(profile);
         eng.prepare(48_000.0, 128);
         eng.handle_event(GuitarEvent::NoteOn {
             event_id: 1,
@@ -984,7 +989,7 @@ mod tests {
         let sr = 48_000.0f32;
         let test_cases = [(6u8, 40.0f32), (5, 45.0), (4, 50.0), (3, 55.0), (2, 59.0), (1, 64.0), (1, 76.0)];
         for (s, midi) in test_cases {
-            let mut eng = GuitarEngine::new(&PROFILE_STEEL_DREADNOUGHT);
+            let mut eng = new_boxed_engine(&PROFILE_STEEL_DREADNOUGHT);
             eng.prepare(sr, 128);
             eng.set_plain_parameter(GuitarParamId::TuningDrift, 0.0);
             eng.set_plain_parameter(GuitarParamId::PitchGlide, 0.0);
@@ -1055,7 +1060,7 @@ mod tests {
 
     #[test]
     fn test_damper_silences_quickly() {
-        let mut eng = GuitarEngine::new(&PROFILE_STEEL_DREADNOUGHT);
+        let mut eng = new_boxed_engine(&PROFILE_STEEL_DREADNOUGHT);
         eng.prepare(48_000.0, 128);
         eng.handle_event(GuitarEvent::NoteOn {
             event_id: 1,
@@ -1096,7 +1101,7 @@ mod tests {
     #[test]
     fn test_block_size_invariance() {
         let run_chunked = |chunk: usize| -> (Vec<f32>, Vec<f32>) {
-            let mut eng = GuitarEngine::new(&PROFILE_STEEL_DREADNOUGHT);
+            let mut eng = new_boxed_engine(&PROFILE_STEEL_DREADNOUGHT);
             eng.prepare(48_000.0, 128);
             eng.reset(42);
             eng.handle_event(GuitarEvent::NoteOn {
@@ -1131,7 +1136,7 @@ mod tests {
 
     #[test]
     fn test_loud_six_string_strum_has_no_clipping_or_discontinuities() {
-        let mut eng = GuitarEngine::new(&PROFILE_STEEL_DREADNOUGHT);
+        let mut eng = new_boxed_engine(&PROFILE_STEEL_DREADNOUGHT);
         eng.prepare(48_000.0, 128);
         eng.reset(7);
         // Hard 6-string G major chord strum at velocity 1.0 with Accent
@@ -1174,7 +1179,7 @@ mod tests {
 
     #[test]
     fn test_repluck_noteoff_and_sympathetic_zero_chatter() {
-        let mut eng = GuitarEngine::new(&PROFILE_STEEL_DREADNOUGHT);
+        let mut eng = new_boxed_engine(&PROFILE_STEEL_DREADNOUGHT);
         eng.prepare(48_000.0, 128);
         eng.reset(99);
         let mut l = vec![0.0f32; 14_400];
@@ -1248,7 +1253,7 @@ mod tests {
 
     #[test]
     fn test_vibrato_toggle_and_sympathetic_isolation_zero_buzz() {
-        let mut eng = GuitarEngine::new(&PROFILE_STEEL_FINGERSTYLE);
+        let mut eng = new_boxed_engine(&PROFILE_STEEL_FINGERSTYLE);
         eng.prepare(48_000.0, 128);
         eng.reset(123);
         eng.set_plain_parameter(GuitarParamId::FingerMix, 0.50);
@@ -1311,7 +1316,7 @@ mod tests {
 
     #[test]
     fn test_pull_off_keeps_fundamental_and_clean_rest_tail() {
-        let mut eng = GuitarEngine::new(&PROFILE_STEEL_FINGERSTYLE);
+        let mut eng = new_boxed_engine(&PROFILE_STEEL_FINGERSTYLE);
         eng.prepare(48_000.0, 128);
         eng.reset(77);
         eng.set_plain_parameter(GuitarParamId::FingerMix, 0.44);
@@ -1393,7 +1398,7 @@ mod tests {
         // Regression test for polarization coupling spinning too fast on high fretted notes (D5/E5),
         // which previously caused a deep -30 dB phase null at ~250 ms followed by a +10..+22 dB
         // metallic H2/H3 swell right at the end of held melody phrases!
-        let mut eng = GuitarEngine::new(&PROFILE_STEEL_FINGERSTYLE);
+        let mut eng = new_boxed_engine(&PROFILE_STEEL_FINGERSTYLE);
         eng.prepare(48_000.0, 128);
         eng.reset(777);
         eng.set_plain_parameter(GuitarParamId::FingerMix, 0.45);
@@ -1466,7 +1471,7 @@ mod tests {
     fn test_package_a_fret_buzz_and_per_string_stereo() {
         // 1. High fret_buzz on a hard low-E attack produces measurable smooth HF buzz difference vs fret_buzz=0
         let render_buzz = |buzz: f32| -> Vec<f32> {
-            let mut eng = GuitarEngine::new(&PROFILE_STEEL_DREADNOUGHT);
+            let mut eng = new_boxed_engine(&PROFILE_STEEL_DREADNOUGHT);
             eng.prepare(48_000.0, 128);
             eng.reset(55);
             eng.set_plain_parameter(GuitarParamId::FretBuzz, buzz);
@@ -1492,7 +1497,7 @@ mod tests {
 
         // 1b. Normal nylon fingerstyle thumb pluck (vel=0.80, fret_buzz=0.08) must stay 100% buzz-free!
         let render_nylon_thumb = |buzz: f32| -> Vec<f32> {
-            let mut eng = Box::new(GuitarEngine::new(&PROFILE_NYLON_CLASSICAL));
+            let mut eng = new_boxed_engine(&PROFILE_NYLON_CLASSICAL);
             eng.prepare(48_000.0, 128);
             eng.reset(56);
             eng.set_plain_parameter(GuitarParamId::FingerMix, 0.92);
@@ -1519,7 +1524,7 @@ mod tests {
 
         // 2. Per-string stereo bias: string 6 (bass) leans slightly more L than string 1 (treble)
         let pan_ratio = |string: u8, pitch: f32| -> f32 {
-            let mut eng = GuitarEngine::new(&PROFILE_STEEL_DREADNOUGHT);
+            let mut eng = new_boxed_engine(&PROFILE_STEEL_DREADNOUGHT);
             eng.prepare(48_000.0, 128);
             eng.reset(11);
             eng.set_plain_parameter(GuitarParamId::StereoWidth, 0.85);
@@ -1555,7 +1560,7 @@ mod tests {
     fn test_package_b_harmonics_nodes_and_release_velocity() {
         // Verify expanded harmonic nodes (12F, 7F, 5F, 4F/9F) all sound cleanly and stay bounded
         for &node in &[12i32, 7, 5, 4, 9, 3] {
-            let mut eng = GuitarEngine::new(&PROFILE_STEEL_DREADNOUGHT);
+            let mut eng = new_boxed_engine(&PROFILE_STEEL_DREADNOUGHT);
             eng.prepare(48_000.0, 128);
             eng.handle_event(GuitarEvent::NoteOn {
                 event_id: 1,
@@ -1576,7 +1581,7 @@ mod tests {
 
         // Fast release_velocity damps quicker than gentle release_velocity
         let release_tail_rms = |rvel: f32| -> f32 {
-            let mut eng = GuitarEngine::new(&PROFILE_STEEL_DREADNOUGHT);
+            let mut eng = new_boxed_engine(&PROFILE_STEEL_DREADNOUGHT);
             eng.prepare(48_000.0, 128);
             eng.reset(88);
             eng.set_plain_parameter(GuitarParamId::RoomMix, 0.0);
@@ -1617,7 +1622,7 @@ mod tests {
     fn test_package_c_room_mix_and_nylon_warmth() {
         // 1. room_mix = 0.0 has much quieter late tail (>150ms after damper) than room_mix = 0.9
         let room_tail_rms = |room_mix: f32, room_size: f32| -> f32 {
-            let mut eng = GuitarEngine::new(&PROFILE_STEEL_DREADNOUGHT);
+            let mut eng = new_boxed_engine(&PROFILE_STEEL_DREADNOUGHT);
             eng.prepare(48_000.0, 128);
             eng.reset(19);
             eng.set_plain_parameter(GuitarParamId::RoomMix, room_mix);
@@ -1647,7 +1652,7 @@ mod tests {
 
         // 2. Nylon classical guitar is warmer (lower HF/total ratio) than bright pick steel guitar
         let hf_ratio = |prof: &'static GuitarProfile, finger: f32| -> f32 {
-            let mut eng = GuitarEngine::new(prof);
+            let mut eng = new_boxed_engine(prof);
             eng.prepare(48_000.0, 128);
             eng.reset(31);
             eng.set_plain_parameter(GuitarParamId::FingerMix, finger);
@@ -1682,7 +1687,7 @@ mod tests {
     fn test_package_d_multi_sample_rate_and_poly_fallback() {
         // 1. Pitch accuracy & stability across 44.1 kHz, 48 kHz, and 96 kHz
         for &sr in &[44_100.0f32, 48_000.0f32, 96_000.0f32] {
-            let mut eng = Box::new(GuitarEngine::new(&PROFILE_STEEL_DREADNOUGHT));
+            let mut eng = new_boxed_engine(&PROFILE_STEEL_DREADNOUGHT);
             eng.prepare(sr, 128);
             eng.set_plain_parameter(GuitarParamId::TuningDrift, 0.0);
             eng.set_plain_parameter(GuitarParamId::PitchGlide, 0.0);
@@ -1710,7 +1715,7 @@ mod tests {
         }
 
         // 2. poly_fallback allocates an idle string instead of stealing when low notes overlap on string 6
-        let mut eng = Box::new(GuitarEngine::new(&PROFILE_STEEL_DREADNOUGHT));
+        let mut eng = new_boxed_engine(&PROFILE_STEEL_DREADNOUGHT);
         eng.prepare(48_000.0, 128);
         eng.set_plain_parameter(GuitarParamId::StringMode, 1.0); // poly_fallback
         // Two notes in E2..G2 range (strict_6string only allows string 6, so second would steal string 6!)
@@ -1759,7 +1764,7 @@ mod tests {
         let g_chord = [(6u8, 3i32), (5, 2), (4, 0), (3, 0), (2, 0), (1, 3)];
 
         for (p_idx, &prof) in profiles.iter().enumerate() {
-            let mut eng = Box::new(GuitarEngine::new(prof));
+            let mut eng = new_boxed_engine(prof);
             eng.prepare(48_000.0, 128);
             eng.reset(2026 + p_idx as u64);
             eng.set_plain_parameter(GuitarParamId::FretBuzz, 0.35);
@@ -1938,7 +1943,7 @@ mod tests {
     fn test_high_fret_melody_and_nylon_damper_zero_click_or_clip() {
         // 1. High-fret chorus lead melody (E5 / F5 / G5 on string 1, Steel Fingerstyle OM) must stay
         //    100% free of right-channel soft_ceil overdrive/clipping distortion.
-        let mut eng = Box::new(GuitarEngine::new(&PROFILE_STEEL_FINGERSTYLE));
+        let mut eng = new_boxed_engine(&PROFILE_STEEL_FINGERSTYLE);
         eng.prepare(48_000.0, 128);
         eng.reset(606);
         eng.set_plain_parameter(GuitarParamId::FingerMix, 0.44);
@@ -2005,7 +2010,7 @@ mod tests {
 
         // Verify zero damper chop click across multiple waveform phases (catches 1-sample g_y step bugs!)
         for &phase_off in &[0usize, 23, 57, 113] {
-            let mut neng = Box::new(GuitarEngine::new(&PROFILE_NYLON_CLASSICAL));
+            let mut neng = new_boxed_engine(&PROFILE_NYLON_CLASSICAL);
             neng.prepare(48_000.0, 128);
             neng.reset(1010);
             neng.set_plain_parameter(GuitarParamId::FingerMix, 0.92);
@@ -2086,7 +2091,7 @@ mod tests {
     fn test_package_e_exciter_variation_nylon_contrast_and_early_reflections() {
         // 1. Consecutive identical fingerstyle plucks exhibit organic p-i-m-a micro-variation
         //    (non-identical transients) while staying strictly clean & deterministic.
-        let mut eng = Box::new(GuitarEngine::new(&PROFILE_STEEL_FINGERSTYLE));
+        let mut eng = new_boxed_engine(&PROFILE_STEEL_FINGERSTYLE);
         eng.prepare(48_000.0, 128);
         eng.reset(707);
         eng.set_plain_parameter(GuitarParamId::FingerMix, 0.90);
@@ -2128,7 +2133,7 @@ mod tests {
 
         // 2. Room ambience (`room_mix > 0`) adds clean studio space without comb-filter coloration
         let render_er = |room_mix: f32| -> (Vec<f32>, Vec<f32>) {
-            let mut e = Box::new(GuitarEngine::new(&PROFILE_STEEL_DREADNOUGHT));
+            let mut e = new_boxed_engine(&PROFILE_STEEL_DREADNOUGHT);
             e.prepare(48_000.0, 128);
             e.reset(808);
             e.set_plain_parameter(GuitarParamId::RoomMix, room_mix);
@@ -2162,7 +2167,7 @@ mod tests {
         // 3. Nylon classical bass E2/A2 sustain + fret_buzz=0.08 must stay 100% buzz-free (identical to fret_buzz=0.0)
         //    and keep low-buzz sustain ratio d2/rms < 0.010 across the entire bass sustain tail.
         let render_nylon_bass = |buzz: f32| -> (Vec<f32>, Vec<f32>) {
-            let mut ne = Box::new(GuitarEngine::new(&PROFILE_NYLON_CLASSICAL));
+            let mut ne = new_boxed_engine(&PROFILE_NYLON_CLASSICAL);
             ne.prepare(48_000.0, 128);
             ne.reset(909);
             ne.set_plain_parameter(GuitarParamId::FingerMix, 0.92);
@@ -2216,7 +2221,7 @@ mod tests {
         // 4. Hard ff 6-string steel dreadnought strum must stay strictly below soft_ceil saturation knee
         //    (|x| <= 0.82) AND have zero accidental fret_buzz leak at default fret_buzz=0.22!
         let render_ff_strum = |fb: f32| -> (Vec<f32>, Vec<f32>) {
-            let mut eng = Box::new(GuitarEngine::new(&PROFILE_STEEL_DREADNOUGHT));
+            let mut eng = new_boxed_engine(&PROFILE_STEEL_DREADNOUGHT);
             eng.prepare(48_000.0, 128);
             eng.reset(7070);
             eng.set_plain_parameter(GuitarParamId::FretBuzz, fb);
@@ -2266,5 +2271,87 @@ mod tests {
             "default steel strum (vel=0.92, fret_buzz=0.22) leaked accidental fret_buzz 'ji' burst: max_diff={}",
             steel_buzz_leak
         );
+    }
+
+    #[test]
+    fn test_package_f_128ms_ir_two_stage_finger_phantom_and_3band_dispersion() {
+        // 1. Verify 128 ms (6144-tap) Body IR carries substantial low-end wooden bloom past 85 ms
+        let ir = body_ir_by_profile_id(1);
+        assert_eq!(ir.left.len(), 6144);
+        let tail_85_115: f32 = (4096..5520)
+            .map(|i| {
+                let l = ir.left[i] as f32 * ir.scale;
+                let r = ir.right[i] as f32 * ir.scale;
+                l * l + r * r
+            })
+            .sum::<f32>()
+            .sqrt();
+        assert!(
+            tail_85_115 > 0.005,
+            "128ms Body IR should retain audible wooden cavity tail beyond 85ms: energy={}",
+            tail_85_115
+        );
+
+        // 2. Verify two-stage finger-nail excitation differs cleanly from pick attack without clicks
+        let render_attack = |dir: PickDirection, fmix: f32, vel: f32| -> (Vec<f32>, Vec<f32>) {
+            let mut eng = new_boxed_engine(&PROFILE_STEEL_FINGERSTYLE);
+            eng.prepare(48_000.0, 128);
+            eng.reset(777);
+            eng.set_plain_parameter(GuitarParamId::FingerMix, fmix);
+            eng.handle_event(GuitarEvent::NoteOn {
+                event_id: 1,
+                pitch_semitones: 55.0,
+                velocity: vel,
+                articulation: Articulation::Normal,
+                string: Some(3),
+                fret: Some(0),
+                pick_direction: dir,
+                harmonic_node: 0,
+            });
+            let n = 12_000;
+            let mut l = vec![0.0f32; n];
+            let mut r = vec![0.0f32; n];
+            eng.process_block(&mut l, &mut r);
+            (l, r)
+        };
+        let (fl, fr) = render_attack(PickDirection::Finger, 0.90, 0.85);
+        let (tl, tr) = render_attack(PickDirection::Thumb, 1.0, 0.85);
+        let mut f_d3 = 0.0f32;
+        let mut diff_ft = 0.0f32;
+        for i in 3..fl.len() {
+            f_d3 = f_d3
+                .max((fl[i] - 3.0 * fl[i - 1] + 3.0 * fl[i - 2] - fl[i - 3]).abs())
+                .max((fr[i] - 3.0 * fr[i - 1] + 3.0 * fr[i - 2] - fr[i - 3]).abs());
+            diff_ft = diff_ft.max((fl[i] - tl[i]).abs()).max((fr[i] - tr[i]).abs());
+        }
+        assert!(f_d3 < 0.025, "two-stage finger excitation produced sharp click: d3={}", f_d3);
+        assert!(diff_ft > 0.01, "finger vs thumb two-stage release must produce distinct contour: diff={}", diff_ft);
+
+        // 3. Verify 3-band loss + 2nd-order dispersion preserves finite, clean sustain across 44.1 / 48 / 96 kHz
+        for &sr in &[44_100.0f32, 48_000.0, 96_000.0] {
+            let mut eng = new_boxed_engine(&PROFILE_STEEL_DREADNOUGHT);
+            eng.prepare(sr, 128);
+            eng.reset(888);
+            eng.handle_event(GuitarEvent::NoteOn {
+                event_id: 1,
+                pitch_semitones: 40.0,
+                velocity: 0.95,
+                articulation: Articulation::Accent,
+                string: Some(6),
+                fret: Some(0),
+                pick_direction: PickDirection::Down,
+                harmonic_node: 0,
+            });
+            let n = (sr * 0.6) as usize;
+            let mut l = vec![0.0f32; n];
+            let mut r = vec![0.0f32; n];
+            eng.process_block(&mut l, &mut r);
+            let mut pk = 0.0f32;
+            for (&a, &b) in l.iter().zip(r.iter()) {
+                assert!(a.is_finite() && b.is_finite(), "non-finite sample at SR={}", sr);
+                pk = pk.max(a.abs()).max(b.abs());
+            }
+            assert!(pk > 0.05 && pk < 0.92, "unexpected peak {} at SR={}", pk, sr);
+        }
     }
 }

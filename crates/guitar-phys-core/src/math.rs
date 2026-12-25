@@ -104,6 +104,23 @@ pub fn cos_f32(x: f32) -> f32 {
     sin_f32(x + PI * 0.5)
 }
 
+/// Accurate atan(x) for freestanding `#![no_std]` (error < 1e-5 across all real x).
+#[inline]
+pub fn atan_f32(x: f32) -> f32 {
+    if !x.is_finite() {
+        return if x > 0.0 { PI * 0.5 } else { -PI * 0.5 };
+    }
+    let ax = abs_f32(x);
+    let recip = ax > 1.0;
+    let z = if recip { 1.0 / ax } else { ax };
+    let z2 = z * z;
+    // 9th-order minimax polynomial on [0, 1]
+    let p = z * (0.99997726
+        + z2 * (-0.33262347 + z2 * (0.19354346 + z2 * (-0.11643287 + z2 * (0.05265332 - z2 * 0.01172120)))));
+    let r = if recip { PI * 0.5 - p } else { p };
+    if x < 0.0 { -r } else { r }
+}
+
 #[inline]
 pub fn tanh_f32(x: f32) -> f32 {
     if x >= 6.0 {
@@ -276,6 +293,9 @@ mod tests {
         assert!((exp_f32(-1.0) - (-1.0f32).exp()).abs() < 1e-4);
         for &v in &[0.1f32, 0.5, 1.0, 2.0, 10.0, 440.0, 20000.0] {
             assert!((ln_f32(v) - v.ln()).abs() < 2e-4, "ln({}) mismatch", v);
+        }
+        for &v in &[-10.0f32, -2.0, -1.0, -0.5, -0.1, 0.0, 0.1, 0.5, 1.0, 2.0, 10.0] {
+            assert!((atan_f32(v) - v.atan()).abs() < 5e-5, "atan({}) mismatch", v);
         }
         // Branchless clamp / sanitize / abs_f32 edge cases
         assert_eq!(clamp(f32::NAN, -1.0, 1.0), -1.0);

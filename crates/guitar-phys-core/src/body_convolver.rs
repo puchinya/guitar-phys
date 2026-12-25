@@ -14,20 +14,20 @@ use core::arch::wasm32::{
 const PART_LEN: usize = 128;
 const FFT_LEN: usize = 256;
 const FREQ_BINS: usize = FFT_LEN / 2 + 1; // 129 Hermitian bins
-const TAIL_PARTS: usize = (BODY_IR_LEN / PART_LEN) - 1; // 31 tail partitions for 4096-tap (85.3ms) IR
+const TAIL_PARTS: usize = (BODY_IR_LEN / PART_LEN) - 1; // 47 tail partitions for 6144-tap (128.0ms) IR
 const FDN_BUF_LEN: usize = 3584; // holds up to 74 ms @ 48 kHz (37 ms @ 96 kHz) per Hadamard FDN room line
 const DIFF1_LEN: usize = 384; // ~3.1 ms input diffuser allpass stage 1
 const DIFF2_LEN: usize = 640; // ~5.4 ms input diffuser allpass stage 2
 const DIFF3_LEN: usize = 896; // ~7.9 ms input diffuser allpass stage 3
 
-/// Zero-latency, block-size-invariant 2048-sample (42.7 ms @ 48 kHz) stereo acoustic guitar Body IR
+/// Zero-latency, block-size-invariant 6144-sample (128.0 ms @ 48 kHz) stereo acoustic guitar Body IR
 /// convolver with real-time parametric body tone controls (`air_resonance`, `body_size`,
 /// `body_brightness`, `mic_blend`, `stereo_width`, `body_mix`).
 ///
 /// Architecture:
 /// - Partition 0 (taps 0..128): direct time-domain dot product over a doubled contiguous ring
 ///   buffer using WASM `simd128` `f32x4` (32 SIMD FMAs per sample per channel) -> 0 samples latency.
-/// - Partitions 1..16 (taps 128..2048): 256-point radix-2 FFT overlap-save partitioned convolution
+/// - Partitions 1..47 (taps 128..6144): 256-point radix-2 FFT overlap-save partitioned convolution
 ///   triggered once every 128 input samples -> bit-identical output for ANY host block size.
 #[derive(Clone)]
 pub struct BodyConvolver {

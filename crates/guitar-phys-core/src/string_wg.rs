@@ -1,6 +1,6 @@
 use crate::math::{
-    abs_f32, clamp, cos_f32, exp_f32, exp2_f32, floor_f32, midi_to_hz, one_pole_coeff, sanitize,
-    sin_f32, tanh_f32, LN_2, PI, Rng, TWO_PI,
+    abs_f32, atan_f32, clamp, cos_f32, exp_f32, exp2_f32, floor_f32, midi_to_hz, one_pole_coeff,
+    sanitize, sin_f32, tanh_f32, LN_2, PI, Rng, TWO_PI,
 };
 #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
 use crate::math::simd::{clamp_f32x4, exp2_f32x4, hsum_f32x4, sanitize_f32x4};
@@ -138,19 +138,31 @@ pub struct PhysicalString {
     comb_buf: [f32; COMB_BUF_LEN],
     comb_write: usize,
 
-    // Loop filter states (2-stage cascaded frequency-selective LPF + 3-stage dispersion allpass per polarization)
+    // Loop filter states (2-stage LPF + 3-tap symmetric f^2 friction FIR + 2x 1st-order & 1x 2nd-order dispersion APF)
     lp_y: f32,
     lp_y2: f32,
     lp_x: f32,
     lp_x2: f32,
+    fric_x1_y: f32,
+    fric_x2_y: f32,
+    fric_x1_x: f32,
+    fric_x2_x: f32,
     hf_smooth_y: f32,
     hf_smooth_x: f32,
     g_smooth_y: f32,
     g_smooth_x: f32,
-    disp_x1_y: [f32; 3],
-    disp_y1_y: [f32; 3],
-    disp_x1_x: [f32; 3],
-    disp_y1_x: [f32; 3],
+    disp_x1_y: [f32; 2],
+    disp_y1_y: [f32; 2],
+    disp_x1_x: [f32; 2],
+    disp_y1_x: [f32; 2],
+    disp2_x1_y: f32,
+    disp2_x2_y: f32,
+    disp2_y1_y: f32,
+    disp2_y2_y: f32,
+    disp2_x1_x: f32,
+    disp2_x2_x: f32,
+    disp2_y1_x: f32,
+    disp2_y2_x: f32,
 
     // Lifecycle & event binding
     pub active: bool,
@@ -210,9 +222,11 @@ pub struct PhysicalString {
     exc_noise_lp_state: f32,
     exc_air_lp_state: f32,
     exc_nail_gain: f32,
+    exc_nail_delay_samples: u32,
     exc_nail_samples: u32,
     exc_nail_total: u32,
     exc_nail_freq_scale: f32,
+    exc_nail_lpf_a: f32,
     exc_nail_lp_state: f32,
     comb_flush_samples: u32,
     comb_dirty_samples: u32,
@@ -239,6 +253,13 @@ pub struct PhysicalString {
     harm_comb_decay_sr: f32,
     buzz_att: f32,
     buzz_rel: f32,
+    // Precomputed 3-band friction SR scale, 2nd-order dispersion pole cos, and band-limited phantom harmonic filter
+    sr_fric_scale: f32,
+    disp2_cos_tp: f32,
+    phantom_hp_a: f32,
+    phantom_lp_a: f32,
+    phantom_hp_state: f32,
+    phantom_lp_state: f32,
     // Cached constant / profile-dependent bandpass & stiffness coefficients (zero per-sample exp/cos)
     cached_fret_stiff: f32,
     buzz_r: f32,
@@ -262,6 +283,7 @@ pub struct PhysicalString {
     cached_g_y: f32,
     cached_g_x: f32,
     cached_disp_c: f32,
+    cached_disp_f0: f32,
     cached_tau_disp: f32,
     cached_inv_f0_pol: f32,
     cached_hf_stage_y: f32,
@@ -305,14 +327,26 @@ impl PhysicalString {
             lp_y2: 0.0,
             lp_x: 0.0,
             lp_x2: 0.0,
+            fric_x1_y: 0.0,
+            fric_x2_y: 0.0,
+            fric_x1_x: 0.0,
+            fric_x2_x: 0.0,
             hf_smooth_y: 0.09,
             hf_smooth_x: 0.05,
             g_smooth_y: 0.995,
             g_smooth_x: 0.997,
-            disp_x1_y: [0.0; 3],
-            disp_y1_y: [0.0; 3],
-            disp_x1_x: [0.0; 3],
-            disp_y1_x: [0.0; 3],
+            disp_x1_y: [0.0; 2],
+            disp_y1_y: [0.0; 2],
+            disp_x1_x: [0.0; 2],
+            disp_y1_x: [0.0; 2],
+            disp2_x1_y: 0.0,
+            disp2_x2_y: 0.0,
+            disp2_y1_y: 0.0,
+            disp2_y2_y: 0.0,
+            disp2_x1_x: 0.0,
+            disp2_x2_x: 0.0,
+            disp2_y1_x: 0.0,
+            disp2_y2_x: 0.0,
             active: false,
             has_energy: false,
             note_held: false,
@@ -364,9 +398,11 @@ impl PhysicalString {
             exc_noise_lp_state: 0.0,
             exc_air_lp_state: 0.0,
             exc_nail_gain: 0.0,
+            exc_nail_delay_samples: 0,
             exc_nail_samples: 0,
             exc_nail_total: 1,
             exc_nail_freq_scale: 1.0,
+            exc_nail_lpf_a: 0.65,
             exc_nail_lp_state: 0.0,
             comb_flush_samples: 0,
             comb_dirty_samples: 0,
@@ -390,6 +426,12 @@ impl PhysicalString {
             harm_comb_decay_sr: 0.994,
             buzz_att: 0.0535,
             buzz_rel: 0.00587,
+            sr_fric_scale: 1.0,
+            disp2_cos_tp: 0.9980,
+            phantom_hp_a: 0.9148,
+            phantom_lp_a: 0.6578,
+            phantom_hp_state: 0.0,
+            phantom_lp_state: 0.0,
             cached_fret_stiff: 1.0,
             buzz_r: 0.95,
             buzz_a1: -1.8,
@@ -411,7 +453,8 @@ impl PhysicalString {
             cached_g_y: 0.995,
             cached_g_x: 0.997,
             cached_disp_c: 0.0,
-            cached_tau_disp: 3.0,
+            cached_disp_f0: -1.0,
+            cached_tau_disp: 4.0,
             cached_inv_f0_pol: 1.0 / 329.62756,
             cached_hf_stage_y: -1.0,
             cached_hf_stage_x: -1.0,
@@ -449,6 +492,18 @@ impl PhysicalString {
         self.harm_comb_decay_sr = exp_f32(-1.0 / (0.00346 * sr).max(1.0));
         self.buzz_att = 1.0 - one_pole_coeff(420.0, sr);
         self.buzz_rel = 1.0 - one_pole_coeff(45.0, sr);
+        // 3-band internal friction scale: alpha(sr) ~ (sr / 48000)^2 preserves physical f^2 rolloff across SRs
+        let sr_ratio = sr / 48_000.0;
+        self.sr_fric_scale = clamp(sr_ratio * sr_ratio, 0.25, 4.0);
+        // 2nd-order dispersion allpass low-frequency pole (~480 Hz) -> monotonic HF sharpness stretch
+        let theta_p = TWO_PI * clamp(480.0, 200.0, sr * 0.10) / sr;
+        self.disp2_cos_tp = cos_f32(theta_p);
+        // Band-limited longitudinal tension modulation ("phantom harmonics"): 680 Hz HPF -> 3.2 kHz LPF
+        self.phantom_hp_a = one_pole_coeff(680.0, sr);
+        self.phantom_lp_a = one_pole_coeff(3200.0, sr);
+        self.phantom_hp_state = 0.0;
+        self.phantom_lp_state = 0.0;
+        self.cached_disp_f0 = -1.0;
         // Precompute fixed string fret-buzz resonator coefficients for this string & SR
         let f_bz = clamp(2200.0 + 160.0 * (5.0 - self.string_index as f32), 1400.0, sr * 0.35);
         let r_bz = clamp(exp_f32(-PI * f_bz / (3.8 * sr)), 0.0, 0.990);
@@ -474,14 +529,28 @@ impl PhysicalString {
         self.lp_y2 = 0.0;
         self.lp_x = 0.0;
         self.lp_x2 = 0.0;
+        self.fric_x1_y = 0.0;
+        self.fric_x2_y = 0.0;
+        self.fric_x1_x = 0.0;
+        self.fric_x2_x = 0.0;
         self.hf_smooth_y = 0.09;
         self.hf_smooth_x = 0.05;
         self.g_smooth_y = 0.995;
         self.g_smooth_x = 0.997;
-        self.disp_x1_y = [0.0; 3];
-        self.disp_y1_y = [0.0; 3];
-        self.disp_x1_x = [0.0; 3];
-        self.disp_y1_x = [0.0; 3];
+        self.disp_x1_y = [0.0; 2];
+        self.disp_y1_y = [0.0; 2];
+        self.disp_x1_x = [0.0; 2];
+        self.disp_y1_x = [0.0; 2];
+        self.disp2_x1_y = 0.0;
+        self.disp2_x2_y = 0.0;
+        self.disp2_y1_y = 0.0;
+        self.disp2_y2_y = 0.0;
+        self.disp2_x1_x = 0.0;
+        self.disp2_x2_x = 0.0;
+        self.disp2_y1_x = 0.0;
+        self.disp2_y2_x = 0.0;
+        self.phantom_hp_state = 0.0;
+        self.phantom_lp_state = 0.0;
         self.active = false;
         self.has_energy = false;
         self.note_held = false;
@@ -509,6 +578,7 @@ impl PhysicalString {
         self.exc_noise_hp_prev = 0.0;
         self.exc_noise_lp_state = 0.0;
         self.exc_air_lp_state = 0.0;
+        self.exc_nail_delay_samples = 0;
         self.exc_nail_samples = 0;
         self.exc_nail_total = 1;
         self.exc_nail_lp_state = 0.0;
@@ -541,6 +611,7 @@ impl PhysicalString {
         self.cached_tf_x = -1.0;
         self.cached_hf_stage_y = -1.0;
         self.cached_hf_stage_x = -1.0;
+        self.cached_disp_f0 = -1.0;
     }
 
     /// Sync an idle string's resting pitch to its physical open tuning (so sympathetic resonance
@@ -576,10 +647,24 @@ impl PhysicalString {
         self.lp_y2 = 0.0;
         self.lp_x = 0.0;
         self.lp_x2 = 0.0;
-        self.disp_x1_y = [0.0; 3];
-        self.disp_y1_y = [0.0; 3];
-        self.disp_x1_x = [0.0; 3];
-        self.disp_y1_x = [0.0; 3];
+        self.fric_x1_y = 0.0;
+        self.fric_x2_y = 0.0;
+        self.fric_x1_x = 0.0;
+        self.fric_x2_x = 0.0;
+        self.disp_x1_y = [0.0; 2];
+        self.disp_y1_y = [0.0; 2];
+        self.disp_x1_x = [0.0; 2];
+        self.disp_y1_x = [0.0; 2];
+        self.disp2_x1_y = 0.0;
+        self.disp2_x2_y = 0.0;
+        self.disp2_y1_y = 0.0;
+        self.disp2_y2_y = 0.0;
+        self.disp2_x1_x = 0.0;
+        self.disp2_x2_x = 0.0;
+        self.disp2_y1_x = 0.0;
+        self.disp2_y2_x = 0.0;
+        self.phantom_hp_state = 0.0;
+        self.phantom_lp_state = 0.0;
         self.comb_flush_samples = 0;
         self.comb_dirty_samples = 0;
     }
@@ -603,12 +688,26 @@ impl PhysicalString {
         self.lp_y2 *= factor;
         self.lp_x *= factor;
         self.lp_x2 *= factor;
-        for st in 0..3 {
+        self.fric_x1_y *= factor;
+        self.fric_x2_y *= factor;
+        self.fric_x1_x *= factor;
+        self.fric_x2_x *= factor;
+        for st in 0..2 {
             self.disp_x1_y[st] *= factor;
             self.disp_y1_y[st] *= factor;
             self.disp_x1_x[st] *= factor;
             self.disp_y1_x[st] *= factor;
         }
+        self.disp2_x1_y *= factor;
+        self.disp2_x2_y *= factor;
+        self.disp2_y1_y *= factor;
+        self.disp2_y2_y *= factor;
+        self.disp2_x1_x *= factor;
+        self.disp2_x2_x *= factor;
+        self.disp2_y1_x *= factor;
+        self.disp2_y2_x *= factor;
+        self.phantom_hp_state *= factor * factor;
+        self.phantom_lp_state *= factor * factor;
         self.comb_buf = [0.0; COMB_BUF_LEN];
         self.comb_flush_samples = 0;
         self.comb_dirty_samples = 0;
@@ -748,6 +847,7 @@ impl PhysicalString {
                     self.exc_noise_samples = 0;
                     self.exc_noise_total = 1;
                     self.exc_nail_gain = 0.0;
+                    self.exc_nail_delay_samples = 0;
                     self.exc_nail_samples = 0;
                     self.comb_flush_samples = 0;
                     self.pending_body_tap += 0.005 * vel;
@@ -764,6 +864,7 @@ impl PhysicalString {
                     self.exc_noise_samples = 0;
                     self.exc_noise_total = 1;
                     self.exc_nail_gain = 0.0;
+                    self.exc_nail_delay_samples = 0;
                     self.exc_nail_samples = 0;
                     self.comb_flush_samples = 0;
                 }
@@ -784,6 +885,7 @@ impl PhysicalString {
                     self.exc_noise_samples = (self.sample_rate * 0.0028) as u32;
                     self.exc_noise_total = self.exc_noise_samples.max(1);
                     self.exc_nail_gain = 0.0;
+                    self.exc_nail_delay_samples = 0;
                     self.exc_nail_samples = 0;
                     self.comb_flush_samples = 0;
                     let fret_dist = (new_fret - prev_fret).abs().max(1) as f32;
@@ -971,6 +1073,7 @@ impl PhysicalString {
             self.exc_noise_samples = (self.sample_rate * 0.015) as u32;
             self.exc_noise_total = self.exc_noise_samples.max(1);
             self.exc_nail_gain = 0.0;
+            self.exc_nail_delay_samples = 0;
             self.exc_nail_samples = 0;
             self.comb_flush_samples = 0;
             self.pending_body_tap += 0.19 * eff_vel;
@@ -1016,20 +1119,56 @@ impl PhysicalString {
             self.exc_noise_samples = ((self.sample_rate * (0.0014 + 0.0018 * eff_vel)) as u32).clamp(18, 200);
             self.exc_noise_total = self.exc_noise_samples.max(1);
 
-            // Tactile fingernail / pick-edge release glint (exact clean v0.1.1 on nylon; p-i-m-a varied on steel)
+            // Two-stage flesh-then-nail double-contact release model:
+            // On fingerstyle/classical plucks, the fleshy fingertip loads the string first (t=0, warm woody fundamental)
+            // and the fingernail edge releases 0.32..0.78 ms later (stage 2, C1-smooth band-limited contour).
+            // On pick strokes, the pick edge fires immediately (delay = 0).
             let contact_amt = 0.32 + 0.68 * finger_amt;
             let nail_micro = 1.0 + finger_cycle * 0.16 * finger_amt + angle_var * 0.08;
+            let is_thumb = p.pick_direction == PickDirection::Thumb;
+            let finger_stage_scale = if finger_amt > 0.15 {
+                if is_thumb {
+                    0.62
+                } else if is_classical_nylon {
+                    1.02
+                } else {
+                    1.14
+                }
+            } else {
+                1.0
+            };
             self.exc_nail_gain = contact_amt
                 * exc_prof.nail_transient_gain
                 * vel_bright
                 * fret_warmth
                 * fret_warmth
                 * nail_micro
+                * finger_stage_scale
                 * (0.68 + 0.32 * (1.0 - str_prof.wound_factor));
             self.exc_nail_freq_scale = clamp(exc_prof.finger_lpf_hz / 2800.0, 0.58, 1.05);
             let nail_dur_sec = (0.00078 + 0.00028 * str_prof.wound_factor) / self.exc_nail_freq_scale;
             self.exc_nail_samples = ((self.sample_rate * nail_dur_sec) as u32).clamp(14, 96);
             self.exc_nail_total = self.exc_nail_samples.max(1);
+            if finger_amt > 0.15 {
+                let delay_ms = (if is_thumb {
+                    0.62 - 0.16 * eff_vel
+                } else {
+                    (0.56 - 0.20 * eff_vel) * finger_amt
+                }) * (0.80 + 0.32 * str_prof.wound_factor);
+                self.exc_nail_delay_samples =
+                    ((self.sample_rate * delay_ms * 0.001) as u32).clamp(6, 56);
+                let nail_cutoff_hz = if is_classical_nylon {
+                    (2150.0 + 480.0 * str_prof.wound_factor + 620.0 * vel_bright) * fret_warmth
+                } else if is_thumb {
+                    (2300.0 + 750.0 * vel_bright) * fret_warmth
+                } else {
+                    (2850.0 + 1350.0 * vel_bright) * fret_warmth
+                };
+                self.exc_nail_lpf_a = one_pole_coeff(nail_cutoff_hz, self.sample_rate);
+            } else {
+                self.exc_nail_delay_samples = 0;
+                self.exc_nail_lpf_a = clamp(self.exc_lpf_a * 0.90, 0.38, 0.96);
+            }
             self.exc_nail_lp_state = 0.0;
             self.comb_flush_samples = 0;
 
@@ -1610,25 +1749,52 @@ impl PhysicalString {
         self.hf_smooth_y += (hf_y - self.hf_smooth_y) * self.hf_slew;
         self.hf_smooth_x += (hf_x - self.hf_smooth_x) * self.hf_slew;
 
-        // 2-stage cascaded frequency-selective passive loop LPF (-12 dB/oct per round-trip):
-        // Gauge-calibrated: plain steel strings (1-2) hold crisp 3-6 kHz bronze/steel bell clarity (0.27/0.26),
-        // while wound strings (3-6) stay warm and woody (0.35/0.33) with matched y/x overtone decay!
-        let hf_y_mul = 0.27 + 0.08 * str_prof.wound_factor;
-        let hf_x_mul = 0.26 + 0.07 * str_prof.wound_factor;
-        let hf_stage_y = clamp(self.hf_smooth_y * hf_y_mul, 0.006, 0.46);
-        let hf_stage_x = clamp(self.hf_smooth_x * hf_x_mul, 0.006, 0.46);
+        // 3-band passive string loss:
+        // 1) Broad DC/low-end radiation gain `g_smooth`
+        // 2) 2-stage cascaded 1-pole LPF (slightly lighter so 500 Hz-2.5 kHz singing mids bloom longer)
+        // 3) Zero-phase-distortion symmetric 3-tap FIR (`alpha + (1-2*alpha) z^-1 + alpha z^-2`, exact 1.0-sample delay)
+        //    reproducing physical f^2 internal friction so >5 kHz rolls off silky-smoothly without dulling mids!
+        let hf_y_mul = 0.24 + 0.07 * str_prof.wound_factor;
+        let hf_x_mul = 0.23 + 0.06 * str_prof.wound_factor;
+        let hf_stage_y = clamp(self.hf_smooth_y * hf_y_mul, 0.006, 0.44);
+        let hf_stage_x = clamp(self.hf_smooth_x * hf_x_mul, 0.006, 0.44);
+        let fric_y = clamp((0.014 + 0.062 * hf_stage_y) * self.sr_fric_scale, 0.004, 0.15);
+        let fric_x = clamp((0.010 + 0.052 * hf_stage_x) * self.sr_fric_scale, 0.003, 0.15);
 
-        // 3-stage cascaded dispersion allpass coefficient c in [-0.24, 0.0] for authentic steel-string stiffness.
-        // Physical stiffness scales inversely with length squared (B ~ 1/L^2 = 2^(fret/6)), cached per fret.
+        // Hybrid dispersion allpass (2x 1st-order APF + 1x 2nd-order biquad APF with low-freq pole):
+        // Accurately stretches upper partials f_n = n*f0*sqrt(1 + B*n^2) while keeping exact sub-cent pitch at f0!
         let fret_stiff = self.cached_fret_stiff;
         let disp_c = -clamp(
             str_prof.inharmonicity_b * 1050.0 * gp.inharmonicity * fret_stiff,
             0.0,
             0.24,
         );
-        if disp_c != self.cached_disp_c {
+        let r2 = clamp((-disp_c) * 1.15, 0.0, 0.30);
+        let disp2_a1 = -2.0 * r2 * self.disp2_cos_tp;
+        let disp2_a2 = r2 * r2;
+        if disp_c != self.cached_disp_c || abs_f32(f0_y - self.cached_disp_f0) > 0.25 {
+            let w0 = TWO_PI * f0_y / self.sample_rate;
+            let sw = sin_f32(w0);
+            let cw = cos_f32(w0);
+            let s2w = 2.0 * sw * cw;
+            let c2w = 2.0 * cw * cw - 1.0;
+            let tau_ap1 = if w0 > 1e-4 {
+                1.0 - (2.0 / w0) * atan_f32((disp_c * sw) / (1.0 + disp_c * cw).max(0.1))
+            } else {
+                (1.0 - disp_c) / (1.0 + disp_c)
+            };
+            let tau_ap2 = if r2 > 1e-6 && w0 > 1e-4 {
+                2.0 - (2.0 / w0)
+                    * atan_f32((disp2_a1 * sw + disp2_a2 * s2w) / (1.0 + disp2_a1 * cw + disp2_a2 * c2w).max(0.1))
+            } else if r2 > 1e-6 {
+                2.0 * (1.0 - disp2_a2) / (1.0 + disp2_a1 + disp2_a2).max(0.1)
+            } else {
+                2.0
+            };
             self.cached_disp_c = disp_c;
-            self.cached_tau_disp = 3.0 * (1.0 - disp_c) / (1.0 + disp_c);
+            self.cached_disp_f0 = f0_y;
+            // Exact combined delay: 2x 1st-order APF + 1x 2nd-order APF + 1.0-sample symmetric 3-tap friction FIR
+            self.cached_tau_disp = 2.0 * tau_ap1 + tau_ap2 + 1.0;
         }
         let tau_disp = self.cached_tau_disp;
 
@@ -1671,7 +1837,7 @@ impl PhysicalString {
             Self::read_lagrange3(&self.ring_x, self.write_idx, delay_x),
         );
 
-        // 2-stage cascaded passive lowpass loop filter + 3-stage dispersion allpass (paired y/x SIMD on WASM)
+        // 2-stage LPF + 3-tap symmetric f^2 internal friction FIR + hybrid 1st/2nd-order dispersion APF (y/x SIMD)
         #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
         let (filt_y, filt_x) = {
             let v_hf = f32x4(hf_stage_y, hf_stage_x, 0.0, 0.0);
@@ -1686,9 +1852,23 @@ impl PhysicalString {
             self.lp_y2 = f32x4_extract_lane::<0>(v_lp2);
             self.lp_x2 = f32x4_extract_lane::<1>(v_lp2);
 
-            let mut v_filt = f32x4_mul(v_lp2, f32x4(self.g_smooth_y, self.g_smooth_x, 0.0, 0.0));
+            // Symmetric 3-tap f^2 internal friction FIR: alpha*(x[n] + x[n-2]) + (1 - 2*alpha)*x[n-1]
+            let v_fa = f32x4(fric_y, fric_x, 0.0, 0.0);
+            let v_fc = f32x4(1.0 - 2.0 * fric_y, 1.0 - 2.0 * fric_x, 0.0, 0.0);
+            let v_fx1 = f32x4(self.fric_x1_y, self.fric_x1_x, 0.0, 0.0);
+            let v_fx2 = f32x4(self.fric_x2_y, self.fric_x2_x, 0.0, 0.0);
+            let v_fric = f32x4_add(
+                f32x4_mul(v_fa, f32x4_add(v_lp2, v_fx2)),
+                f32x4_mul(v_fc, v_fx1),
+            );
+            self.fric_x2_y = self.fric_x1_y;
+            self.fric_x2_x = self.fric_x1_x;
+            self.fric_x1_y = f32x4_extract_lane::<0>(v_lp2);
+            self.fric_x1_x = f32x4_extract_lane::<1>(v_lp2);
+
+            let mut v_filt = f32x4_mul(v_fric, f32x4(self.g_smooth_y, self.g_smooth_x, 0.0, 0.0));
             let v_c = f32x4_splat(disp_c);
-            for st in 0..3 {
+            for st in 0..2 {
                 let v_x1 = f32x4(self.disp_x1_y[st], self.disp_x1_x[st], 0.0, 0.0);
                 let v_y1 = f32x4(self.disp_y1_y[st], self.disp_y1_x[st], 0.0, 0.0);
                 let v_ap = sanitize_f32x4(f32x4_sub(
@@ -1701,7 +1881,29 @@ impl PhysicalString {
                 self.disp_y1_x[st] = f32x4_extract_lane::<1>(v_ap);
                 v_filt = v_ap;
             }
-            (f32x4_extract_lane::<0>(v_filt), f32x4_extract_lane::<1>(v_filt))
+            // 2nd-order biquad dispersion allpass: y = a2*(x - y2) + a1*(x1 - y1) + x2
+            let v_a1 = f32x4_splat(disp2_a1);
+            let v_a2 = f32x4_splat(disp2_a2);
+            let v_dx1 = f32x4(self.disp2_x1_y, self.disp2_x1_x, 0.0, 0.0);
+            let v_dx2 = f32x4(self.disp2_x2_y, self.disp2_x2_x, 0.0, 0.0);
+            let v_dy1 = f32x4(self.disp2_y1_y, self.disp2_y1_x, 0.0, 0.0);
+            let v_dy2 = f32x4(self.disp2_y2_y, self.disp2_y2_x, 0.0, 0.0);
+            let v_ap2 = sanitize_f32x4(f32x4_add(
+                f32x4_add(
+                    f32x4_mul(v_a2, f32x4_sub(v_filt, v_dy2)),
+                    f32x4_mul(v_a1, f32x4_sub(v_dx1, v_dy1)),
+                ),
+                v_dx2,
+            ));
+            self.disp2_x2_y = self.disp2_x1_y;
+            self.disp2_x2_x = self.disp2_x1_x;
+            self.disp2_x1_y = f32x4_extract_lane::<0>(v_filt);
+            self.disp2_x1_x = f32x4_extract_lane::<1>(v_filt);
+            self.disp2_y2_y = self.disp2_y1_y;
+            self.disp2_y2_x = self.disp2_y1_x;
+            self.disp2_y1_y = f32x4_extract_lane::<0>(v_ap2);
+            self.disp2_y1_x = f32x4_extract_lane::<1>(v_ap2);
+            (f32x4_extract_lane::<0>(v_ap2), f32x4_extract_lane::<1>(v_ap2))
         };
 
         #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
@@ -1711,11 +1913,20 @@ impl PhysicalString {
             self.lp_x = sanitize((1.0 - hf_stage_x) * delayed_x + hf_stage_x * self.lp_x);
             self.lp_x2 = sanitize((1.0 - hf_stage_x) * self.lp_x + hf_stage_x * self.lp_x2);
 
-            let mut fy = self.lp_y2 * self.g_smooth_y;
-            let mut fx = self.lp_x2 * self.g_smooth_x;
+            // Symmetric 3-tap f^2 internal friction FIR (exact 1.0-sample linear phase delay)
+            let fr_y = fric_y * (self.lp_y2 + self.fric_x2_y) + (1.0 - 2.0 * fric_y) * self.fric_x1_y;
+            self.fric_x2_y = self.fric_x1_y;
+            self.fric_x1_y = self.lp_y2;
 
-            // 3-stage cascaded dispersion allpass filter (authentic steel-string stiffness shimmer)
-            for st in 0..3 {
+            let fr_x = fric_x * (self.lp_x2 + self.fric_x2_x) + (1.0 - 2.0 * fric_x) * self.fric_x1_x;
+            self.fric_x2_x = self.fric_x1_x;
+            self.fric_x1_x = self.lp_x2;
+
+            let mut fy = fr_y * self.g_smooth_y;
+            let mut fx = fr_x * self.g_smooth_x;
+
+            // 2-stage 1st-order dispersion APF + 1-stage 2nd-order biquad dispersion APF
+            for st in 0..2 {
                 let ap_y = disp_c * fy + self.disp_x1_y[st] - disp_c * self.disp_y1_y[st];
                 self.disp_x1_y[st] = fy;
                 self.disp_y1_y[st] = sanitize(ap_y);
@@ -1726,7 +1937,23 @@ impl PhysicalString {
                 self.disp_y1_x[st] = sanitize(ap_x);
                 fx = self.disp_y1_x[st];
             }
-            (fy, fx)
+            let ap2_y = sanitize(
+                disp2_a2 * (fy - self.disp2_y2_y) + disp2_a1 * (self.disp2_x1_y - self.disp2_y1_y) + self.disp2_x2_y,
+            );
+            self.disp2_x2_y = self.disp2_x1_y;
+            self.disp2_x1_y = fy;
+            self.disp2_y2_y = self.disp2_y1_y;
+            self.disp2_y1_y = ap2_y;
+
+            let ap2_x = sanitize(
+                disp2_a2 * (fx - self.disp2_y2_x) + disp2_a1 * (self.disp2_x1_x - self.disp2_y1_x) + self.disp2_x2_x,
+            );
+            self.disp2_x2_x = self.disp2_x1_x;
+            self.disp2_x1_x = fx;
+            self.disp2_y2_x = self.disp2_y1_x;
+            self.disp2_y1_x = ap2_x;
+
+            (ap2_y, ap2_x)
         };
 
         // Pitch-normalized energy-conserving polarization coupling:
@@ -1748,8 +1975,10 @@ impl PhysicalString {
         let mut exc_y = 0.0f32;
         let mut exc_x = 0.0f32;
         let mut airborne_pick = 0.0f32;
-        let exc_generating =
-            self.exc_pos < self.exc_total_samples || self.exc_noise_samples > 0 || self.exc_nail_samples > 0;
+        let exc_generating = self.exc_pos < self.exc_total_samples
+            || self.exc_noise_samples > 0
+            || self.exc_nail_delay_samples > 0
+            || self.exc_nail_samples > 0;
         let exc_filter_active = abs_f32(self.exc_lpf_state) > 1e-5 || abs_f32(self.exc_lpf_state2) > 1e-5;
         if self.repluck_damp_samples == 0 && (exc_generating || exc_filter_active || self.comb_flush_samples > 0) {
             let mut raw = 0.0f32;
@@ -1801,23 +2030,25 @@ impl PhysicalString {
                 self.exc_air_lp_state *= self.air_lp_a;
                 airborne_pick += self.exc_air_lp_state;
             }
-            // Add silky Hann-windowed fingernail/pick-edge release glint, smoothly band-limited
-            if self.exc_nail_samples > 0 {
+            // Stage 2: delayed C1-smooth fingernail / pick-edge release contour (double-contact fingerstyle realism)
+            if self.exc_nail_delay_samples > 0 {
+                self.exc_nail_delay_samples -= 1;
+            } else if self.exc_nail_samples > 0 {
                 let total = (self.exc_nail_total as f32).max(1.0);
                 let elapsed = total - (self.exc_nail_samples as f32);
                 let u = (elapsed + 0.5) / total;
                 let win = sin_f32(PI * u);
                 let n_phase = TWO_PI * u * (1.35 * self.exc_nail_freq_scale + 0.20);
-                let raw_nail = (sin_f32(n_phase) + 0.25 * sin_f32(n_phase * 1.55))
+                let raw_nail = (sin_f32(n_phase) + 0.28 * sin_f32(n_phase * 1.55))
                     * win
                     * win
                     * self.exc_nail_gain;
-                let nail_a = clamp(self.exc_lpf_a * 0.90, 0.38, 0.96);
+                let nail_a = self.exc_nail_lpf_a;
                 self.exc_nail_lp_state = (1.0 - nail_a) * raw_nail + nail_a * self.exc_nail_lp_state;
                 shaped += self.exc_nail_lp_state;
                 self.exc_nail_samples -= 1;
             } else if abs_f32(self.exc_nail_lp_state) > 1e-6 {
-                let nail_a = clamp(self.exc_lpf_a * 0.90, 0.38, 0.96);
+                let nail_a = self.exc_nail_lpf_a;
                 self.exc_nail_lp_state *= nail_a;
                 shaped += self.exc_nail_lp_state;
             }
@@ -2014,11 +2245,23 @@ impl PhysicalString {
         }
 
         // Bridge force: soundboard-normal vertical punch (76%) + parallel wood sustain bloom (24%)
-        // (physically accurate top-plate admittance ratio; prevents destructive y/x phase cancellation!)
-        // Mode-selective body coupling boosts bridge radiation slightly when pitch hits A0/T(1,1)/B1.
-        // + subtle C-infinity spruce bridge-plate 2nd-harmonic warmth on strong attacks (DC-blocked by BodyConvolver)
+        // + band-limited longitudinal tension modulation ("phantom harmonics", 680 Hz - 3.2 kHz):
+        // Driven by transverse string energy (y^2 + 0.65*x^2), adding organic wound-string growl & upper-partial
+        // sum/difference richness on strong attacks while keeping DC, sub-bass, and >4 kHz spotless!
         let lin_bridge = (next_y * 0.76 + next_x * 0.24) * str_prof.bridge_admittance * (1.0 + body_couple * 0.35);
-        let raw_bridge = (lin_bridge + 0.024 * lin_bridge * lin_bridge) * mute_out_scale;
+        let trans_sq = (next_y * next_y + 0.65 * next_x * next_x).min(1.6);
+        self.phantom_hp_state = sanitize(
+            (1.0 - self.phantom_hp_a) * trans_sq + self.phantom_hp_a * self.phantom_hp_state,
+        );
+        let phantom_hp = trans_sq - self.phantom_hp_state;
+        self.phantom_lp_state = sanitize(
+            (1.0 - self.phantom_lp_a) * phantom_hp + self.phantom_lp_a * self.phantom_lp_state,
+        );
+        let is_nylon_str = exc_prof.finger_lpf_hz < 2200.0;
+        let phantom_gain = (if is_nylon_str { 0.018 } else { 0.042 })
+            * (0.55 + 0.55 * str_prof.wound_factor)
+            * str_prof.bridge_admittance;
+        let raw_bridge = (lin_bridge + self.phantom_lp_state * phantom_gain) * mute_out_scale;
         self.prev_bridge_out2 = self.prev_bridge_out;
         self.prev_bridge_out = raw_bridge;
         // Advance C1-continuous crossfade tail BEFORE reading so n=0 continues seamlessly with exact slope `v0`

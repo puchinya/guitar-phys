@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
-"""Physically modeled 2048-sample (42.7 ms @ 48 kHz) stereo acoustic guitar Body IR generator.
+"""Physically modeled 6144-sample (128.0 ms @ 48 kHz) stereo acoustic guitar Body IR generator.
 
-Synthesizes high-density (~360 overlapping orthotropic spruce/rosewood modes + Helmholtz A0
-cavity + bending-wave dispersion + dual studio condenser mic spatial radiation + close wooden
-studio early reflections) calibrated to published acoustic guitar body transfer functions
-(Dreadnought D-28, Fingerstyle OM-28, Bright Pop Dreadnought).
+Synthesizes high-density (~400 overlapping orthotropic spruce/cedar/rosewood modes + Helmholtz A0
+cavity + bending-wave dispersion + dual studio condenser mic spatial radiation) calibrated to
+published acoustic guitar body transfer functions (Dreadnought D-28, Fingerstyle OM-28,
+Bright Pop Dreadnought, Classical Nylon) using zero-padded 8192-point Real Cepstrum causal
+minimum-phase spectral correction.
 
 Outputs quantized i16 stereo IR tables into `crates/guitar-phys-core/src/generated_body_irs.rs`.
 """
@@ -16,7 +17,8 @@ import random
 from pathlib import Path
 
 SR = 48_000.0
-IR_LEN = 4096  # 32 partitions x 128 samples = 85.33 ms @ 48 kHz (full low-end wood bloom!)
+IR_LEN = 6144  # 48 partitions x 128 samples = 128.0 ms @ 48 kHz (full A0/T1,1 low-end wood bloom!)
+FFT_N = 8192   # Zero-padded power-of-2 FFT for wrap-free causal minimum-phase cepstrum lifter
 
 ROOT = Path(__file__).resolve().parents[1]
 OUT_RS = ROOT / "crates" / "guitar-phys-core" / "src" / "generated_body_irs.rs"
@@ -140,24 +142,30 @@ def synthesize_body_ir(kind: str, seed: int) -> tuple[list[float], list[float]]:
             (700.0, 10.8, 0.78,  0.68, -0.62, 0.26),
         ]
 
-    # 2. High-density spruce/mahogany/rosewood plate modal field (760 Hz .. 11,500 Hz, ~400 overlapping modes)
+    # 2. High-density orthotropic spruce/cedar/rosewood plate modal field (760 Hz .. 11,400 Hz, ~410 modes)
+    # Incorporates realistic non-uniform bracing cluster density and log-normal wood Q variance in 760-3500 Hz
+    # so the 2-25 ms wooden body texture feels organic rather than uniformly synthetic.
     plate_modes = []
     f = 770.0
+    cluster_phase = rng.uniform(0.0, 2.0 * math.pi)
     while f < 11_400.0:
-        step_hz = max(10.0, min(36.0, 8.5 + 0.0056 * f))
-        freq = f + rng.uniform(-0.34, 0.34) * step_hz
-        # Realistic spruce wood damping: Q falls smoothly with frequency so >2.5 kHz decays cleanly in <5 ms
-        # (prevents granular/hissy HF ringing in the Body IR tail while low wood modes bloom richly for 50-80 ms!)
-        q_base = 11.5 * ((800.0 / max(freq, 400.0)) ** 0.48)
-        q = max(3.6, min(14.0, q_base * rng.uniform(0.80, 1.22)))
+        step_hz = max(9.0, min(35.0, 7.8 + 0.0053 * f))
+        freq = f + rng.uniform(-0.38, 0.38) * step_hz
+        # Realistic spruce/cedar wood damping: Q falls smoothly with frequency so >2.5 kHz decays cleanly in <5 ms
+        # while 760-2200 Hz wood-plate formants carry richer 10-25 ms organic body bloom.
+        q_base = 12.2 * ((800.0 / max(freq, 400.0)) ** 0.50)
+        q_jitter = math.exp(rng.uniform(-0.24, 0.24))
+        q = max(3.5, min(15.5, q_base * q_jitter))
 
         # Envelope gain shaped by calibrated acoustic guitar body transfer curve
         env_g = band_target_gain(freq, kind)
         # Mode overlap factor: bandwidth = freq / Q; scale so incoherent sum of overlapping modes tracks env_g!
         bw_hz = freq / q
         overlap = max(1.0, bw_hz / step_hz)
-        # Authentic acoustic plate uneven formant variance (organic spruce bracing texture without wild +7 dB lumps!)
-        amp = env_g / math.sqrt(overlap) * rng.uniform(0.54, 1.48) * 0.95
+        # Subtle bracing-cluster formant modulation (strongest in 800-3200 Hz woody body band)
+        cluster_w = 0.16 if freq < 3200.0 else 0.06
+        cluster_mod = 1.0 + cluster_w * math.sin(cluster_phase + 5.8 * math.log2(freq / 770.0))
+        amp = env_g / math.sqrt(overlap) * rng.uniform(0.50, 1.52) * cluster_mod * 0.94
 
         # Spatial dual-mic coupling (phase-coherent in HF so Side never exceeds Mid -> zero phasey headphone buzz!):
         # Left = lower-bout/soundhole condenser (warmer), Right = 12th-fret condenser (crisper, tight 0.04 ms ITD)
@@ -167,7 +175,7 @@ def synthesize_body_ir(kind: str, seed: int) -> tuple[list[float], list[float]]:
         w_r = (0.90 + 0.22 * mic_tilt) * (w_l / max(abs(w_l), 1e-6)) * same_sign * rng.uniform(0.76, 1.12)
 
         # Bending-wave flexural dispersion: higher frequencies travel faster across spruce top + micro path spread
-        disp_ms = 0.06 + 0.45 * ((800.0 / max(freq, 800.0)) ** 0.5) + rng.uniform(0.0, 0.58)
+        disp_ms = 0.06 + 0.48 * ((800.0 / max(freq, 800.0)) ** 0.5) + rng.uniform(0.0, 0.62)
         plate_modes.append((freq, q, amp, w_l, w_r, disp_ms))
         f += step_hz
 
@@ -211,16 +219,16 @@ def synthesize_body_ir(kind: str, seed: int) -> tuple[list[float], list[float]]:
             ir_r[n + 2] += direct_gain * pulse * 0.94
 
     # 4. Warm low-passed wood-cabinet body bloom only (NO raw HF slap-echo copies!)
-    # Smooth time-varying darkening after 4.5 ms lets crisp 2.5-6 kHz bridge snap shine cleanly!
-    a_tail = math.exp(-2.0 * math.pi * 1350.0 / SR)
+    # Smooth time-varying darkening after 5.2 ms preserves 10-25 ms woody mid bloom while eliminating HF tail grain.
+    a_tail = math.exp(-2.0 * math.pi * 1420.0 / SR)
     st_l = 0.0
     st_r = 0.0
     for n in range(IR_LEN):
         st_l = (1.0 - a_tail) * ir_l[n] + a_tail * st_l
         st_r = (1.0 - a_tail) * ir_r[n] + a_tail * st_r
         t_ms = n / (SR * 0.001)
-        if t_ms > 4.5:
-            blend = min(1.0, (t_ms - 4.5) / 9.5)
+        if t_ms > 5.2:
+            blend = min(1.0, (t_ms - 5.2) / 10.5)
             ir_l[n] = ir_l[n] * (1.0 - blend) + st_l * blend
             ir_r[n] = ir_r[n] * (1.0 - blend) + st_r * blend
 
@@ -259,19 +267,20 @@ def synthesize_body_ir(kind: str, seed: int) -> tuple[list[float], list[float]]:
             a = [x * inv_n for x in a]
         return a
 
-    hl = fft_radix2([complex(x, 0.0) for x in ir_l], False)
-    hr = fft_radix2([complex(x, 0.0) for x in ir_r], False)
-    half_n = IR_LEN // 2
+    # Zero-padded 8192-point FFT eliminates wrap-around during causal minimum-phase spectral calibration
+    hl = fft_radix2([complex(x, 0.0) for x in ir_l] + [0.0j] * (FFT_N - IR_LEN), False)
+    hr = fft_radix2([complex(x, 0.0) for x in ir_r] + [0.0j] * (FFT_N - IR_LEN), False)
+    half_n = FFT_N // 2
     raw_mag = [0.5 * (abs(hl[k]) + abs(hr[k])) for k in range(half_n + 1)]
-    freqs = [k * SR / IR_LEN for k in range(half_n + 1)]
+    freqs = [k * SR / FFT_N for k in range(half_n + 1)]
 
     # Wide 0.95-octave macro envelope calibration: locks overall tonal balance while PRESERVING
     # 100% of the authentic +/-8 dB spruce/mahogany body resonances and A0/T(1,1) anti-resonance notches!
     smooth_mag = [0.0] * (half_n + 1)
     for k in range(1, half_n + 1):
         fc = freqs[k]
-        lo = max(1, int(fc * 0.45 * IR_LEN / SR))
-        hi = min(half_n, int(fc * 2.15 * IR_LEN / SR))
+        lo = max(1, int(fc * 0.45 * FFT_N / SR))
+        hi = min(half_n, int(fc * 2.15 * FFT_N / SR))
         num = 0.0
         den = 0.0
         sigma_oct = 0.65 if fc < 700.0 else 0.42
@@ -284,7 +293,7 @@ def synthesize_body_ir(kind: str, seed: int) -> tuple[list[float], list[float]]:
 
     # Compute EXACT causal minimum-phase spectral correction via Real Cepstrum!
     # Eliminates all zero-phase pre-ringing so the spruce soundboard transient hits razor-tight at t=0.
-    log_corr = [0.0 + 0.0j] * IR_LEN
+    log_corr = [0.0 + 0.0j] * FFT_N
     for k in range(1, half_n + 1):
         target = band_target_gain(freqs[k], kind)
         corr = target / max(smooth_mag[k], 0.08)
@@ -292,12 +301,12 @@ def synthesize_body_ir(kind: str, seed: int) -> tuple[list[float], list[float]]:
         lc = math.log(corr)
         log_corr[k] = complex(lc, 0.0)
         if k < half_n:
-            log_corr[IR_LEN - k] = complex(lc, 0.0)
+            log_corr[FFT_N - k] = complex(lc, 0.0)
     log_corr[0] = complex(math.log(0.18), 0.0)
 
     cep = fft_radix2(log_corr, True)
     # Causal minimum-phase lifter: keep n=0 & n=N/2, double 1..N/2-1, zero N/2+1..N-1
-    cep_min = [0.0 + 0.0j] * IR_LEN
+    cep_min = [0.0 + 0.0j] * FFT_N
     cep_min[0] = complex(cep[0].real, 0.0)
     cep_min[half_n] = complex(cep[half_n].real, 0.0)
     for n in range(1, half_n):
@@ -314,16 +323,16 @@ def synthesize_body_ir(kind: str, seed: int) -> tuple[list[float], list[float]]:
         hl[k] *= m_filt
         hr[k] *= m_filt
         if k < half_n:
-            hl[IR_LEN - k] = hl[k].conjugate()
-            hr[IR_LEN - k] = hr[k].conjugate()
+            hl[FFT_N - k] = hl[k].conjugate()
+            hr[FFT_N - k] = hr[k].conjugate()
 
-    ir_l = [x.real for x in fft_radix2(hl, True)]
-    ir_r = [x.real for x in fft_radix2(hr, True)]
+    ir_l = [x.real for x in fft_radix2(hl, True)[:IR_LEN]]
+    ir_r = [x.real for x in fft_radix2(hr, True)[:IR_LEN]]
 
-    # Gentle 2-sample anti-click onset and raised-cosine fade-out on tail
+    # Gentle 2-sample anti-click onset and smooth 512-sample (10.7 ms) raised-cosine fade-out on 128 ms tail
     ir_l[0] *= 0.5
     ir_r[0] *= 0.5
-    fade_len = 384
+    fade_len = 512
     for i in range(fade_len):
         w_fade = 0.5 * (1.0 + math.cos(math.pi * (i + 1) / fade_len))
         idx = IR_LEN - fade_len + i
