@@ -709,7 +709,7 @@ pub fn render_gozen0jino_page(guitardsl_path: &Path, out_dir: &Path, strum_param
         peak = peak.max(l.abs()).max(r.abs());
     }
 
-    let target_peak = 0.87f32; // -1.2 dBFS clean headroom
+    let target_peak = 0.84f32; // -1.5 dBFS clean headroom (zero >0.85 saturation knee)
     if peak > target_peak {
         let scale = target_peak / peak;
         for i in 0..n {

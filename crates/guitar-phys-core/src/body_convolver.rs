@@ -15,7 +15,10 @@ const PART_LEN: usize = 128;
 const FFT_LEN: usize = 256;
 const FREQ_BINS: usize = FFT_LEN / 2 + 1; // 129 Hermitian bins
 const TAIL_PARTS: usize = (BODY_IR_LEN / PART_LEN) - 1; // 47 tail partitions for 6144-tap (128.0ms) IR
-const FDN_BUF_LEN: usize = 3584; // holds up to 74 ms @ 48 kHz (37 ms @ 96 kHz) per Hadamard FDN room line
+const FDN_CH: usize = 8;
+const FDN_BUF_LEN: usize = 2560; // holds up to 53 ms @ 48 kHz (26.6 ms @ 96 kHz) per Hadamard FDN room line
+const ITD_BUF_LEN: usize = 64; // holds up to 1.33 ms @ 48 kHz for frequency-dependent dual-mic ITD
+const ER_BUF_LEN: usize = 2048; // holds up to 42.6 ms @ 48 kHz (21.3 ms @ 96 kHz) for diffused wooden booth ER
 const DIFF1_LEN: usize = 384; // ~3.1 ms input diffuser allpass stage 1
 const DIFF2_LEN: usize = 640; // ~5.4 ms input diffuser allpass stage 2
 const DIFF3_LEN: usize = 896; // ~7.9 ms input diffuser allpass stage 3
@@ -111,6 +114,16 @@ pub struct BodyConvolver {
     param_slew: f32,
     params_initialized: bool,
 
+    // Frequency-dependent dual-mic capture model (soundhole proximity shelf + >260 Hz inter-mic ITD)
+    prox_lp_a: f32,
+    prox_lp_l: f32,
+    itd_xover_a: f32,
+    itd_lp_l: f32,
+    itd_lp_r: f32,
+    itd_buf_l: [f32; ITD_BUF_LEN],
+    itd_buf_r: [f32; ITD_BUF_LEN],
+    itd_write: usize,
+
     // Output DC blockers (L/R) — sample-rate-calibrated ~18 Hz
     dc_r: f32,
     dc_x1_l: f32,
@@ -118,8 +131,8 @@ pub struct BodyConvolver {
     dc_x1_r: f32,
     dc_y1_r: f32,
 
-    // 3-stage Schroeder allpass diffuser + modulated 4-channel Hadamard FDN warm wooden studio room
-    // (smears static comb spikes completely; RT60 ~0.40s, silky 1.45 kHz warm wood absorption)
+    // 3-stage Schroeder allpass diffuser + comb-free diffused booth ER + modulated 8-channel Hadamard FDN
+    // (smears static comb spikes completely; dense wooden studio reflections + silky 8ch FDN tail)
     diff1_l: [f32; DIFF1_LEN],
     diff1_r: [f32; DIFF1_LEN],
     diff1_idx: usize,
@@ -132,13 +145,21 @@ pub struct BodyConvolver {
     diff3_r: [f32; DIFF3_LEN],
     diff3_idx: usize,
     diff3_len: usize,
-    fdn_buf: [[f32; FDN_BUF_LEN]; 4],
-    fdn_idx: [usize; 4],
-    fdn_len: [usize; 4],
-    fdn_gain: [f32; 4],
-    fdn_lp: [f32; 4],
-    fdn_mod_phase: [f32; 4],
-    fdn_mod_inc: [f32; 4],
+    er_lp_a: f32,
+    er_lp_l: f32,
+    er_lp_r: f32,
+    er_buf_l: [f32; ER_BUF_LEN],
+    er_buf_r: [f32; ER_BUF_LEN],
+    er_write: usize,
+    er_taps_l: [usize; 4],
+    er_taps_r: [usize; 4],
+    fdn_buf: [[f32; FDN_BUF_LEN]; FDN_CH],
+    fdn_idx: [usize; FDN_CH],
+    fdn_len: [usize; FDN_CH],
+    fdn_gain: [f32; FDN_CH],
+    fdn_lp: [f32; FDN_CH],
+    fdn_mod_phase: [f32; FDN_CH],
+    fdn_mod_inc: [f32; FDN_CH],
     fdn_lp_a: f32,
     fdn_in_lp_l: f32,
     fdn_in_lp_r: f32,
@@ -214,6 +235,14 @@ impl BodyConvolver {
             shelf_gain_target: 0.0,
             param_slew: 0.008,
             params_initialized: false,
+            prox_lp_a: 0.976,
+            prox_lp_l: 0.0,
+            itd_xover_a: 0.966,
+            itd_lp_l: 0.0,
+            itd_lp_r: 0.0,
+            itd_buf_l: [0.0; ITD_BUF_LEN],
+            itd_buf_r: [0.0; ITD_BUF_LEN],
+            itd_write: 0,
             dc_r: 0.9975,
             dc_x1_l: 0.0,
             dc_y1_l: 0.0,
@@ -231,13 +260,32 @@ impl BodyConvolver {
             diff3_r: [0.0; DIFF3_LEN],
             diff3_idx: 0,
             diff3_len: 379,
-            fdn_buf: [[0.0; FDN_BUF_LEN]; 4],
-            fdn_idx: [0; 4],
-            fdn_len: [887, 1223, 1607, 2081],
-            fdn_gain: [0.70, 0.63, 0.54, 0.45],
-            fdn_lp: [0.0; 4],
-            fdn_mod_phase: [0.0, 1.5707964, 3.1415927, 4.712389],
-            fdn_mod_inc: [0.000030, 0.000040, 0.000048, 0.000056],
+            er_lp_a: 0.75,
+            er_lp_l: 0.0,
+            er_lp_r: 0.0,
+            er_buf_l: [0.0; ER_BUF_LEN],
+            er_buf_r: [0.0; ER_BUF_LEN],
+            er_write: 0,
+            er_taps_l: [319, 529, 739, 1009],
+            er_taps_r: [373, 593, 811, 1087],
+            fdn_buf: [[0.0; FDN_BUF_LEN]; FDN_CH],
+            fdn_idx: [0; FDN_CH],
+            fdn_len: [769, 953, 1153, 1367, 1597, 1847, 2111, 2383],
+            fdn_gain: [0.72, 0.68, 0.63, 0.58, 0.53, 0.48, 0.44, 0.39],
+            fdn_lp: [0.0; FDN_CH],
+            fdn_mod_phase: [
+                0.0,
+                0.7853982,
+                1.5707964,
+                2.3561945,
+                3.1415927,
+                3.9269908,
+                4.712389,
+                5.497787,
+            ],
+            fdn_mod_inc: [
+                0.000025, 0.000030, 0.000036, 0.000042, 0.000048, 0.000054, 0.000060, 0.000068,
+            ],
             fdn_lp_a: 0.82,
             fdn_in_lp_l: 0.0,
             fdn_in_lp_r: 0.0,
@@ -273,6 +321,12 @@ impl BodyConvolver {
         self.air_y2_r = 0.0;
         self.shelf_lp_l = 0.0;
         self.shelf_lp_r = 0.0;
+        self.prox_lp_l = 0.0;
+        self.itd_lp_l = 0.0;
+        self.itd_lp_r = 0.0;
+        self.itd_buf_l = [0.0; ITD_BUF_LEN];
+        self.itd_buf_r = [0.0; ITD_BUF_LEN];
+        self.itd_write = 0;
         self.dc_x1_l = 0.0;
         self.dc_y1_l = 0.0;
         self.dc_x1_r = 0.0;
@@ -286,10 +340,24 @@ impl BodyConvolver {
         self.diff3_l = [0.0; DIFF3_LEN];
         self.diff3_r = [0.0; DIFF3_LEN];
         self.diff3_idx = 0;
-        self.fdn_buf = [[0.0; FDN_BUF_LEN]; 4];
-        self.fdn_idx = [0; 4];
-        self.fdn_lp = [0.0; 4];
-        self.fdn_mod_phase = [0.0, 1.5707964, 3.1415927, 4.712389];
+        self.er_lp_l = 0.0;
+        self.er_lp_r = 0.0;
+        self.er_buf_l = [0.0; ER_BUF_LEN];
+        self.er_buf_r = [0.0; ER_BUF_LEN];
+        self.er_write = 0;
+        self.fdn_buf = [[0.0; FDN_BUF_LEN]; FDN_CH];
+        self.fdn_idx = [0; FDN_CH];
+        self.fdn_lp = [0.0; FDN_CH];
+        self.fdn_mod_phase = [
+            0.0,
+            0.7853982,
+            1.5707964,
+            2.3561945,
+            3.1415927,
+            3.9269908,
+            4.712389,
+            5.497787,
+        ];
         self.fdn_in_lp_l = 0.0;
         self.fdn_in_lp_r = 0.0;
         self.fdn_hp_l = 0.0;
@@ -695,10 +763,14 @@ impl BodyConvolver {
         // Parametric Helmholtz A0 air-cavity trim biquad
         self.update_air_filter(body_size, air_resonance);
 
+        // Dual-mic proximity effect (185 Hz soundhole warmth) & >260 Hz ITD crossover
+        self.prox_lp_a = one_pole_coeff(185.0, self.sample_rate);
+        self.itd_xover_a = one_pole_coeff(260.0, self.sample_rate);
+
         // Smooth high-shelf tilt around 2.1 kHz driven by body_brightness (0.60 neutral)
         self.shelf_a = one_pole_coeff(2100.0, self.sample_rate);
 
-        // 3-stage input diffuser + modulated 4-channel Hadamard FDN warm wooden studio room
+        // 3-stage input diffuser + comb-free diffused wooden booth ER + modulated 8-channel Hadamard FDN
         // Scaled smoothly by `room_size` (0.0 = tight booth 0.20s, 0.45 = warm studio 0.36s, 1.0 = concert hall 0.95s)
         let rsz = self.room_size;
         let delay_scale = 0.70 + 0.62 * rsz;
@@ -711,9 +783,21 @@ impl BodyConvolver {
         if self.diff1_idx >= self.diff1_len { self.diff1_idx = 0; }
         if self.diff2_idx >= self.diff2_len { self.diff2_idx = 0; }
         if self.diff3_idx >= self.diff3_len { self.diff3_idx = 0; }
-        let base_delays: [f32; 4] = [0.01848, 0.02548, 0.03348, 0.04335];
-        let mod_rates_hz: [f32; 4] = [0.23, 0.31, 0.37, 0.43];
-        for k in 0..4 {
+
+        // Post-diffuser asymmetric wooden booth Early Reflections (6.8..22.8 ms, softened via ~2.2 kHz LPF)
+        self.er_lp_a = one_pole_coeff(2200.0, self.sample_rate);
+        let er_l_sec: [f32; 4] = [0.00681, 0.01129, 0.01573, 0.02141];
+        let er_r_sec: [f32; 4] = [0.00793, 0.01261, 0.01723, 0.02297];
+        for t in 0..4 {
+            self.er_taps_l[t] = ((er_l_sec[t] * delay_scale * self.sample_rate) as usize).clamp(8, ER_BUF_LEN - 4);
+            self.er_taps_r[t] = ((er_r_sec[t] * delay_scale * self.sample_rate) as usize).clamp(8, ER_BUF_LEN - 4);
+        }
+
+        let base_delays: [f32; FDN_CH] = [
+            0.01553, 0.01877, 0.02237, 0.02617, 0.03019, 0.03457, 0.03917, 0.04421,
+        ];
+        let mod_rates_hz: [f32; FDN_CH] = [0.19, 0.23, 0.29, 0.31, 0.37, 0.41, 0.47, 0.53];
+        for k in 0..FDN_CH {
             let d = ((base_delays[k] * delay_scale * self.sample_rate) as usize).clamp(64, FDN_BUF_LEN - 16);
             self.fdn_len[k] = d;
             if self.fdn_idx[k] >= d {
@@ -991,13 +1075,45 @@ impl BodyConvolver {
 
         let (ir_l, ir_r) = self.convolve_raw(drive);
 
-        // Dual-mic blend (L = warmer lower-bout/soundhole mic, R = crisper 12th-fret mic)
-        // At mic_blend = 0.5 -> balanced stereo pair; 0.0 -> warmer soundhole focus; 1.0 -> crisper 12F focus
+        // Frequency-dependent dual-mic capture model:
+        // L = warmer lower-bout/soundhole cardioid condenser (with distance-coupled 185 Hz proximity warmth)
+        // R = crisper 12th-fret small-diaphragm condenser (with >260 Hz micro-ITD for studio depth & mono bass lock)
         let mb = self.mic_blend;
         let hole_w = 1.15 - 0.35 * mb;
         let neck_w = 0.80 + 0.35 * mb;
-        let mic_l = ir_l * hole_w;
-        let mic_r = ir_r * neck_w;
+        let raw_mic_l = ir_l * hole_w;
+        let raw_mic_r = ir_r * neck_w;
+
+        self.prox_lp_l = sanitize((1.0 - self.prox_lp_a) * raw_mic_l + self.prox_lp_a * self.prox_lp_l);
+        let mic_l_prox = raw_mic_l + self.prox_lp_l * ((1.0 - mb) * 0.22);
+
+        self.itd_lp_l = sanitize((1.0 - self.itd_xover_a) * mic_l_prox + self.itd_xover_a * self.itd_lp_l);
+        self.itd_lp_r = sanitize((1.0 - self.itd_xover_a) * raw_mic_r + self.itd_xover_a * self.itd_lp_r);
+        let hf_l = mic_l_prox - self.itd_lp_l;
+        let hf_r = raw_mic_r - self.itd_lp_r;
+        let iw = self.itd_write;
+        self.itd_buf_l[iw] = hf_l;
+        self.itd_buf_r[iw] = hf_r;
+        self.itd_write = (iw + 1) & (ITD_BUF_LEN - 1);
+
+        let itd_span = (0.00012 + 0.00022 * self.stereo_width) * self.sample_rate;
+        let delay_l = clamp(itd_span * mb * 0.65, 0.0, (ITD_BUF_LEN - 3) as f32);
+        let delay_r = clamp(itd_span * (1.0 - mb * 0.45), 0.0, (ITD_BUF_LEN - 3) as f32);
+
+        let dli = delay_l as usize;
+        let dlf = delay_l - (dli as f32);
+        let dl0 = iw.wrapping_sub(dli) & (ITD_BUF_LEN - 1);
+        let dl1 = iw.wrapping_sub(dli + 1) & (ITD_BUF_LEN - 1);
+        let hf_l_del = self.itd_buf_l[dl0] * (1.0 - dlf) + self.itd_buf_l[dl1] * dlf;
+
+        let dri = delay_r as usize;
+        let drf = delay_r - (dri as f32);
+        let dr0 = iw.wrapping_sub(dri) & (ITD_BUF_LEN - 1);
+        let dr1 = iw.wrapping_sub(dri + 1) & (ITD_BUF_LEN - 1);
+        let hf_r_del = self.itd_buf_r[dr0] * (1.0 - drf) + self.itd_buf_r[dr1] * drf;
+
+        let mic_l = self.itd_lp_l + hf_l_del;
+        let mic_r = self.itd_lp_r + hf_r_del;
 
         // Stereo width via M/S processing + subtle per-string saddle-to-mic stereo separation
         let mid = 0.5 * (mic_l + mic_r);
@@ -1191,35 +1307,34 @@ impl BodyConvolver {
             (out_l, out_r, il, ir)
         };
 
-        // Modulated 4-channel Hadamard FDN read & update:
-        // Note: `fdn_buf[k][w_idx]` holds the sample written `len` samples ago; `w_idx + m` (mod len)
-        // holds the sample written `len - m` samples ago (`18..43 ms` delay — NEVER `1..9` samples!).
+        // Comb-free post-diffuser Early Reflections (wooden studio booth, 6.8..22.8 ms softened @ ~2.2 kHz)
+        self.er_lp_l = sanitize((1.0 - self.er_lp_a) * in_l + self.er_lp_a * self.er_lp_l);
+        self.er_lp_r = sanitize((1.0 - self.er_lp_a) * in_r + self.er_lp_a * self.er_lp_r);
+        let erw = self.er_write;
+        self.er_buf_l[erw] = self.er_lp_l;
+        self.er_buf_r[erw] = self.er_lp_r;
+        self.er_write = (erw + 1) & (ER_BUF_LEN - 1);
+        let er_mask = ER_BUF_LEN - 1;
+        let er_l = 0.42 * self.er_buf_l[erw.wrapping_sub(self.er_taps_l[0]) & er_mask]
+            - 0.32 * self.er_buf_r[erw.wrapping_sub(self.er_taps_l[1]) & er_mask]
+            + 0.25 * self.er_buf_l[erw.wrapping_sub(self.er_taps_l[2]) & er_mask]
+            - 0.18 * self.er_buf_r[erw.wrapping_sub(self.er_taps_l[3]) & er_mask];
+        let er_r = 0.40 * self.er_buf_r[erw.wrapping_sub(self.er_taps_r[0]) & er_mask]
+            + 0.31 * self.er_buf_l[erw.wrapping_sub(self.er_taps_r[1]) & er_mask]
+            - 0.24 * self.er_buf_r[erw.wrapping_sub(self.er_taps_r[2]) & er_mask]
+            + 0.19 * self.er_buf_l[erw.wrapping_sub(self.er_taps_r[3]) & er_mask];
+
+        // Modulated 8-channel unitary Hadamard FDN read & update (2x f32x4 SIMD on WASM):
         let (room_l, room_r) = {
+            const INV_SQRT8: f32 = 0.35355339;
+            const INV_SQRT2: f32 = 0.70710678;
             #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
             {
-                // 4-lane SIMD phase advance + branchless wrap into [0, TWO_PI)
                 let two_pi = f32x4_splat(TWO_PI);
-                let ph_raw = unsafe {
-                    f32x4_add(
-                        v128_load(self.fdn_mod_phase.as_ptr() as *const v128),
-                        v128_load(self.fdn_mod_inc.as_ptr() as *const v128),
-                    )
-                };
-                let wrap_mask = f32x4_ge(ph_raw, two_pi);
-                let ph = f32x4_sub(ph_raw, v128_and(two_pi, wrap_mask));
-                unsafe {
-                    v128_store(self.fdn_mod_phase.as_mut_ptr() as *mut v128, ph);
-                }
-
-                // 4-lane branchless SIMD sin approximation -> mod_off in [1.0, 9.0]
-                let mod_off = f32x4_add(f32x4_splat(5.0), f32x4_mul(f32x4_splat(4.0), sin_f32x4(ph)));
-                let m_int_v = i32x4_trunc_sat_f32x4(mod_off);
-                let m_frac = f32x4_sub(mod_off, f32x4_convert_i32x4(m_int_v));
-
-                let m0 = i32x4_extract_lane::<0>(m_int_v) as usize;
-                let m1 = i32x4_extract_lane::<1>(m_int_v) as usize;
-                let m2 = i32x4_extract_lane::<2>(m_int_v) as usize;
-                let m3 = i32x4_extract_lane::<3>(m_int_v) as usize;
+                let five = f32x4_splat(5.0);
+                let four = f32x4_splat(4.0);
+                let lp_a = f32x4_splat(self.fdn_lp_a);
+                let lp_b = f32x4_splat(1.0 - self.fdn_lp_a);
 
                 #[inline]
                 fn fdn_read_pair(buf: &[f32; FDN_BUF_LEN], w_idx: usize, len: usize, m: usize) -> (f32, f32) {
@@ -1229,69 +1344,107 @@ impl BodyConvolver {
                     (buf[r0], buf[r1])
                 }
 
-                let (a0, b0) = fdn_read_pair(&self.fdn_buf[0], self.fdn_idx[0], self.fdn_len[0], m0);
-                let (a1, b1) = fdn_read_pair(&self.fdn_buf[1], self.fdn_idx[1], self.fdn_len[1], m1);
-                let (a2, b2) = fdn_read_pair(&self.fdn_buf[2], self.fdn_idx[2], self.fdn_len[2], m2);
-                let (a3, b3) = fdn_read_pair(&self.fdn_buf[3], self.fdn_idx[3], self.fdn_len[3], m3);
-
-                let v_s0 = f32x4(a0, a1, a2, a3);
-                let v_s1 = f32x4(b0, b1, b2, b3);
-                let raw = f32x4_add(v_s0, f32x4_mul(f32x4_sub(v_s1, v_s0), m_frac));
-
-                // 4-lane 1-pole wood absorption LPF + gain
-                let lp_a = f32x4_splat(self.fdn_lp_a);
-                let lp_b = f32x4_splat(1.0 - self.fdn_lp_a);
-                let prev_lp = unsafe { v128_load(self.fdn_lp.as_ptr() as *const v128) };
-                let lp = sanitize_f32x4(f32x4_add(f32x4_mul(lp_b, raw), f32x4_mul(lp_a, prev_lp)));
-                unsafe {
-                    v128_store(self.fdn_lp.as_mut_ptr() as *mut v128, lp);
+                #[inline]
+                fn hadamard4_unnorm(v: v128) -> v128 {
+                    let p_even = i32x4_shuffle::<0, 0, 2, 2>(v, v);
+                    let p_odd = i32x4_shuffle::<1, 1, 3, 3>(v, v);
+                    let s1 = f32x4_add(p_even, f32x4_mul(p_odd, f32x4(1.0, -1.0, 1.0, -1.0)));
+                    let q_lo = i32x4_shuffle::<0, 1, 0, 1>(s1, s1);
+                    let q_hi = i32x4_shuffle::<2, 3, 2, 3>(s1, s1);
+                    f32x4_add(q_lo, f32x4_mul(q_hi, f32x4(1.0, 1.0, -1.0, -1.0)))
                 }
-                let gains = unsafe { v128_load(self.fdn_gain.as_ptr() as *const v128) };
-                let vy = f32x4_mul(lp, gains);
 
-                // Orthogonal 4x4 Hadamard matrix via 2 SIMD butterfly shuffles:
-                // s1 = [y0+y1, y0-y1, y2+y3, y2-y3]
-                // m  = 0.5 * [s1[0]+s1[2], s1[1]+s1[3], s1[0]-s1[2], s1[1]-s1[3]]
-                let p_even = i32x4_shuffle::<0, 0, 2, 2>(vy, vy);
-                let p_odd = i32x4_shuffle::<1, 1, 3, 3>(vy, vy);
-                let s1 = f32x4_add(p_even, f32x4_mul(p_odd, f32x4(1.0, -1.0, 1.0, -1.0)));
-                let q_lo = i32x4_shuffle::<0, 1, 0, 1>(s1, s1);
-                let q_hi = i32x4_shuffle::<2, 3, 2, 3>(s1, s1);
-                let vm = f32x4_mul(
-                    f32x4_splat(0.5),
-                    f32x4_add(q_lo, f32x4_mul(q_hi, f32x4(1.0, 1.0, -1.0, -1.0))),
-                );
+                // Group 0 (channels 0..4)
+                let ph0_raw = unsafe {
+                    f32x4_add(
+                        v128_load(self.fdn_mod_phase.as_ptr() as *const v128),
+                        v128_load(self.fdn_mod_inc.as_ptr() as *const v128),
+                    )
+                };
+                let ph0 = f32x4_sub(ph0_raw, v128_and(two_pi, f32x4_ge(ph0_raw, two_pi)));
+                unsafe { v128_store(self.fdn_mod_phase.as_mut_ptr() as *mut v128, ph0); }
+                let mod0 = f32x4_add(five, f32x4_mul(four, sin_f32x4(ph0)));
+                let mi0 = i32x4_trunc_sat_f32x4(mod0);
+                let mf0 = f32x4_sub(mod0, f32x4_convert_i32x4(mi0));
 
-                let v_inj = f32x4(in_l * 0.52, in_r * 0.52, -in_l * 0.48, in_r * 0.48);
-                let v_feeds = sanitize_f32x4(f32x4_add(vm, v_inj));
+                let (a0, b0) = fdn_read_pair(&self.fdn_buf[0], self.fdn_idx[0], self.fdn_len[0], i32x4_extract_lane::<0>(mi0) as usize);
+                let (a1, b1) = fdn_read_pair(&self.fdn_buf[1], self.fdn_idx[1], self.fdn_len[1], i32x4_extract_lane::<1>(mi0) as usize);
+                let (a2, b2) = fdn_read_pair(&self.fdn_buf[2], self.fdn_idx[2], self.fdn_len[2], i32x4_extract_lane::<2>(mi0) as usize);
+                let (a3, b3) = fdn_read_pair(&self.fdn_buf[3], self.fdn_idx[3], self.fdn_len[3], i32x4_extract_lane::<3>(mi0) as usize);
+                let vs0 = f32x4(a0, a1, a2, a3);
+                let raw0 = f32x4_add(vs0, f32x4_mul(f32x4_sub(f32x4(b0, b1, b2, b3), vs0), mf0));
+                let prev_lp0 = unsafe { v128_load(self.fdn_lp.as_ptr() as *const v128) };
+                let lp0 = sanitize_f32x4(f32x4_add(f32x4_mul(lp_b, raw0), f32x4_mul(lp_a, prev_lp0)));
+                unsafe { v128_store(self.fdn_lp.as_mut_ptr() as *mut v128, lp0); }
+                let vy0 = f32x4_mul(lp0, unsafe { v128_load(self.fdn_gain.as_ptr() as *const v128) });
 
-                let i0 = self.fdn_idx[0];
-                let i1 = self.fdn_idx[1];
-                let i2 = self.fdn_idx[2];
-                let i3 = self.fdn_idx[3];
-                self.fdn_buf[0][i0] = f32x4_extract_lane::<0>(v_feeds);
-                self.fdn_buf[1][i1] = f32x4_extract_lane::<1>(v_feeds);
-                self.fdn_buf[2][i2] = f32x4_extract_lane::<2>(v_feeds);
-                self.fdn_buf[3][i3] = f32x4_extract_lane::<3>(v_feeds);
-                self.fdn_idx[0] = if i0 + 1 >= self.fdn_len[0] { 0 } else { i0 + 1 };
-                self.fdn_idx[1] = if i1 + 1 >= self.fdn_len[1] { 0 } else { i1 + 1 };
-                self.fdn_idx[2] = if i2 + 1 >= self.fdn_len[2] { 0 } else { i2 + 1 };
-                self.fdn_idx[3] = if i3 + 1 >= self.fdn_len[3] { 0 } else { i3 + 1 };
+                // Group 1 (channels 4..8)
+                let ph1_raw = unsafe {
+                    f32x4_add(
+                        v128_load(self.fdn_mod_phase.as_ptr().add(4) as *const v128),
+                        v128_load(self.fdn_mod_inc.as_ptr().add(4) as *const v128),
+                    )
+                };
+                let ph1 = f32x4_sub(ph1_raw, v128_and(two_pi, f32x4_ge(ph1_raw, two_pi)));
+                unsafe { v128_store(self.fdn_mod_phase.as_mut_ptr().add(4) as *mut v128, ph1); }
+                let mod1 = f32x4_add(five, f32x4_mul(four, sin_f32x4(ph1)));
+                let mi1 = i32x4_trunc_sat_f32x4(mod1);
+                let mf1 = f32x4_sub(mod1, f32x4_convert_i32x4(mi1));
 
-                // room_l = m1, room_r = m2
-                (f32x4_extract_lane::<1>(vm), f32x4_extract_lane::<2>(vm))
+                let (a4, b4) = fdn_read_pair(&self.fdn_buf[4], self.fdn_idx[4], self.fdn_len[4], i32x4_extract_lane::<0>(mi1) as usize);
+                let (a5, b5) = fdn_read_pair(&self.fdn_buf[5], self.fdn_idx[5], self.fdn_len[5], i32x4_extract_lane::<1>(mi1) as usize);
+                let (a6, b6) = fdn_read_pair(&self.fdn_buf[6], self.fdn_idx[6], self.fdn_len[6], i32x4_extract_lane::<2>(mi1) as usize);
+                let (a7, b7) = fdn_read_pair(&self.fdn_buf[7], self.fdn_idx[7], self.fdn_len[7], i32x4_extract_lane::<3>(mi1) as usize);
+                let vs1 = f32x4(a4, a5, a6, a7);
+                let raw1 = f32x4_add(vs1, f32x4_mul(f32x4_sub(f32x4(b4, b5, b6, b7), vs1), mf1));
+                let prev_lp1 = unsafe { v128_load(self.fdn_lp.as_ptr().add(4) as *const v128) };
+                let lp1 = sanitize_f32x4(f32x4_add(f32x4_mul(lp_b, raw1), f32x4_mul(lp_a, prev_lp1)));
+                unsafe { v128_store(self.fdn_lp.as_mut_ptr().add(4) as *mut v128, lp1); }
+                let vy1 = f32x4_mul(lp1, unsafe { v128_load(self.fdn_gain.as_ptr().add(4) as *const v128) });
+
+                // Exact unitary 8x8 Walsh-Hadamard transform via 2x 4x4 + final butterfly
+                let h0 = hadamard4_unnorm(vy0);
+                let h1 = hadamard4_unnorm(vy1);
+                let sc = f32x4_splat(INV_SQRT8);
+                let vm0 = f32x4_mul(f32x4_add(h0, h1), sc);
+                let vm1 = f32x4_mul(f32x4_sub(h0, h1), sc);
+
+                let v_inj0 = f32x4(in_l * 0.36, in_r * 0.36, -in_l * 0.34, in_r * 0.34);
+                let v_inj1 = f32x4(in_l * 0.34, -in_r * 0.36, -in_l * 0.36, -in_r * 0.34);
+                let vf0 = sanitize_f32x4(f32x4_add(vm0, v_inj0));
+                let vf1 = sanitize_f32x4(f32x4_add(vm1, v_inj1));
+
+                let feeds = [
+                    f32x4_extract_lane::<0>(vf0),
+                    f32x4_extract_lane::<1>(vf0),
+                    f32x4_extract_lane::<2>(vf0),
+                    f32x4_extract_lane::<3>(vf0),
+                    f32x4_extract_lane::<0>(vf1),
+                    f32x4_extract_lane::<1>(vf1),
+                    f32x4_extract_lane::<2>(vf1),
+                    f32x4_extract_lane::<3>(vf1),
+                ];
+                for k in 0..FDN_CH {
+                    let idx = self.fdn_idx[k];
+                    self.fdn_buf[k][idx] = feeds[k];
+                    self.fdn_idx[k] = if idx + 1 >= self.fdn_len[k] { 0 } else { idx + 1 };
+                }
+
+                let rl = INV_SQRT2 * (f32x4_extract_lane::<1>(vm0) + f32x4_extract_lane::<1>(vm1));
+                let rr = INV_SQRT2 * (f32x4_extract_lane::<2>(vm0) + f32x4_extract_lane::<2>(vm1));
+                (rl, rr)
             }
             #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
             {
-                let mut y = [0.0f32; 4];
-                for k in 0..4 {
+                let mut y = [0.0f32; FDN_CH];
+                for k in 0..FDN_CH {
                     let len = self.fdn_len[k];
                     let w_idx = self.fdn_idx[k];
                     self.fdn_mod_phase[k] += self.fdn_mod_inc[k];
                     if self.fdn_mod_phase[k] >= TWO_PI {
                         self.fdn_mod_phase[k] -= TWO_PI;
                     }
-                    let mod_off = 5.0 + 4.0 * sin_f32(self.fdn_mod_phase[k]); // in [1.0, 9.0] -> delay = len - mod_off
+                    let mod_off = 5.0 + 4.0 * sin_f32(self.fdn_mod_phase[k]); // in [1.0, 9.0]
                     let m_int = mod_off as usize;
                     let m_frac = mod_off - (m_int as f32);
                     let sum = w_idx + m_int;
@@ -1301,29 +1454,47 @@ impl BodyConvolver {
                     self.fdn_lp[k] = sanitize((1.0 - self.fdn_lp_a) * raw + self.fdn_lp_a * self.fdn_lp[k]);
                     y[k] = self.fdn_lp[k] * self.fdn_gain[k];
                 }
-                // Orthogonal 4x4 Hadamard feedback mix
-                let m0 = 0.5 * (y[0] + y[1] + y[2] + y[3]);
-                let m1 = 0.5 * (y[0] - y[1] + y[2] - y[3]);
-                let m2 = 0.5 * (y[0] + y[1] - y[2] - y[3]);
-                let m3 = 0.5 * (y[0] - y[1] - y[2] + y[3]);
-                let feeds = [
-                    m0 + in_l * 0.52,
-                    m1 + in_r * 0.52,
-                    m2 - in_l * 0.48,
-                    m3 + in_r * 0.48,
+                // Exact unitary 8x8 Walsh-Hadamard feedback mix
+                let a0 = y[0] + y[1] + y[2] + y[3];
+                let a1 = y[0] - y[1] + y[2] - y[3];
+                let a2 = y[0] + y[1] - y[2] - y[3];
+                let a3 = y[0] - y[1] - y[2] + y[3];
+                let b0 = y[4] + y[5] + y[6] + y[7];
+                let b1 = y[4] - y[5] + y[6] - y[7];
+                let b2 = y[4] + y[5] - y[6] - y[7];
+                let b3 = y[4] - y[5] - y[6] + y[7];
+                let m = [
+                    (a0 + b0) * INV_SQRT8,
+                    (a1 + b1) * INV_SQRT8,
+                    (a2 + b2) * INV_SQRT8,
+                    (a3 + b3) * INV_SQRT8,
+                    (a0 - b0) * INV_SQRT8,
+                    (a1 - b1) * INV_SQRT8,
+                    (a2 - b2) * INV_SQRT8,
+                    (a3 - b3) * INV_SQRT8,
                 ];
-                for k in 0..4 {
+                let feeds = [
+                    m[0] + in_l * 0.36,
+                    m[1] + in_r * 0.36,
+                    m[2] - in_l * 0.34,
+                    m[3] + in_r * 0.34,
+                    m[4] + in_l * 0.34,
+                    m[5] - in_r * 0.36,
+                    m[6] - in_l * 0.36,
+                    m[7] - in_r * 0.34,
+                ];
+                for k in 0..FDN_CH {
                     let idx = self.fdn_idx[k];
                     self.fdn_buf[k][idx] = sanitize(feeds[k]);
                     self.fdn_idx[k] = if idx + 1 >= self.fdn_len[k] { 0 } else { idx + 1 };
                 }
-                (m1, m2)
+                (INV_SQRT2 * (m[1] + m[5]), INV_SQRT2 * (m[2] + m[6]))
             }
         };
-        // Independent studio room ambience wet gain (room_mix = 0.0 -> 100% dry; 0.35 -> natural studio ~0.084)
+        // Independent studio room ambience wet gain (diffused booth ER + 8ch Hadamard FDN)
         let room_wet = 0.24 * self.room_mix * (0.45 + 0.55 * self.stereo_width);
-        out_l += room_l * room_wet;
-        out_r += room_r * room_wet;
+        out_l += (room_l * 0.88 + er_l * 0.26) * room_wet;
+        out_r += (room_r * 0.88 + er_r * 0.26) * room_wet;
 
         // First-order DC blocker (sample-rate-calibrated ~18 Hz)
         #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]

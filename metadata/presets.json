@@ -198,8 +198,8 @@
         },
         "bridge": {
           "sympathetic_return": 0.0048,
-          "direct_feed_gain": 0.34,
-          "body_drive_gain": 0.84,
+          "direct_feed_gain": 0.38,
+          "body_drive_gain": 0.94,
           "residual_lpf_hz": 7200.0,
           "residual_gain": 0.40
         },
@@ -326,7 +326,7 @@
         "bridge": {
           "sympathetic_return": 0.0036,
           "direct_feed_gain": 0.40,
-          "body_drive_gain": 0.86,
+          "body_drive_gain": 0.92,
           "residual_lpf_hz": 7800.0,
           "residual_gain": 0.46
         },
@@ -427,12 +427,12 @@
       },
       "physics": {
         "strings": [
-          { "inharmonicity_b": 0.000032, "decay_y_sec": 1.45, "decay_x_sec": 4.2, "hf_loss_y": 0.245, "hf_loss_x": 0.155, "pol_detune_cents": 0.72, "pol_coupling": 0.0046, "bridge_admittance": 1.06, "wound_factor": 0.00, "relative_gain": 1.10 },
-          { "inharmonicity_b": 0.000028, "decay_y_sec": 1.70, "decay_x_sec": 4.8, "hf_loss_y": 0.225, "hf_loss_x": 0.142, "pol_detune_cents": 0.66, "pol_coupling": 0.0042, "bridge_admittance": 1.04, "wound_factor": 0.00, "relative_gain": 1.08 },
-          { "inharmonicity_b": 0.000024, "decay_y_sec": 1.95, "decay_x_sec": 5.4, "hf_loss_y": 0.205, "hf_loss_x": 0.130, "pol_detune_cents": 0.60, "pol_coupling": 0.0038, "bridge_admittance": 1.02, "wound_factor": 0.00, "relative_gain": 1.04 },
-          { "inharmonicity_b": 0.000026, "decay_y_sec": 2.25, "decay_x_sec": 6.1, "hf_loss_y": 0.128, "hf_loss_x": 0.074, "pol_detune_cents": 0.54, "pol_coupling": 0.0035, "bridge_admittance": 1.00, "wound_factor": 0.85, "relative_gain": 0.92 },
-          { "inharmonicity_b": 0.000022, "decay_y_sec": 2.60, "decay_x_sec": 6.8, "hf_loss_y": 0.120, "hf_loss_x": 0.070, "pol_detune_cents": 0.48, "pol_coupling": 0.0032, "bridge_admittance": 0.96, "wound_factor": 0.95, "relative_gain": 0.86 },
-          { "inharmonicity_b": 0.000018, "decay_y_sec": 2.95, "decay_x_sec": 7.6, "hf_loss_y": 0.114, "hf_loss_x": 0.066, "pol_detune_cents": 0.44, "pol_coupling": 0.0030, "bridge_admittance": 0.94, "wound_factor": 1.00, "relative_gain": 0.82 }
+          { "inharmonicity_b": 0.000032, "decay_y_sec": 1.45, "decay_x_sec": 4.2, "hf_loss_y": 0.245, "hf_loss_x": 0.155, "pol_detune_cents": 0.72, "pol_coupling": 0.0046, "bridge_admittance": 1.06, "wound_factor": 0.00, "relative_gain": 1.22 },
+          { "inharmonicity_b": 0.000028, "decay_y_sec": 1.70, "decay_x_sec": 4.8, "hf_loss_y": 0.225, "hf_loss_x": 0.142, "pol_detune_cents": 0.66, "pol_coupling": 0.0042, "bridge_admittance": 1.04, "wound_factor": 0.00, "relative_gain": 1.20 },
+          { "inharmonicity_b": 0.000024, "decay_y_sec": 1.95, "decay_x_sec": 5.4, "hf_loss_y": 0.205, "hf_loss_x": 0.130, "pol_detune_cents": 0.60, "pol_coupling": 0.0038, "bridge_admittance": 1.02, "wound_factor": 0.00, "relative_gain": 1.16 },
+          { "inharmonicity_b": 0.000026, "decay_y_sec": 2.25, "decay_x_sec": 6.1, "hf_loss_y": 0.128, "hf_loss_x": 0.074, "pol_detune_cents": 0.54, "pol_coupling": 0.0035, "bridge_admittance": 1.00, "wound_factor": 0.85, "relative_gain": 1.04 },
+          { "inharmonicity_b": 0.000022, "decay_y_sec": 2.60, "decay_x_sec": 6.8, "hf_loss_y": 0.120, "hf_loss_x": 0.070, "pol_detune_cents": 0.48, "pol_coupling": 0.0032, "bridge_admittance": 0.96, "wound_factor": 0.95, "relative_gain": 0.98 },
+          { "inharmonicity_b": 0.000018, "decay_y_sec": 2.95, "decay_x_sec": 7.6, "hf_loss_y": 0.114, "hf_loss_x": 0.066, "pol_detune_cents": 0.44, "pol_coupling": 0.0030, "bridge_admittance": 0.94, "wound_factor": 1.00, "relative_gain": 0.94 }
         ],
         "excitation": {
           "pick_pulse_ms_soft": 2.9,
@@ -452,8 +452,8 @@
         },
         "bridge": {
           "sympathetic_return": 0.0044,
-          "direct_feed_gain": 0.26,
-          "body_drive_gain": 0.62,
+          "direct_feed_gain": 0.35,
+          "body_drive_gain": 0.88,
           "residual_lpf_hz": 4800.0,
           "residual_gain": 0.34
         },

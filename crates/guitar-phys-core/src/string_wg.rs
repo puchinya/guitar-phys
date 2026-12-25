@@ -210,6 +210,7 @@ pub struct PhysicalString {
     pluck_count: u32,
     exc_amp_y: f32,
     exc_amp_x: f32,
+    exc_polarity: f32,
     exc_pick_pos: f32,
     exc_comb_depth: f32,
     exc_lpf_a: f32,
@@ -268,8 +269,16 @@ pub struct PhysicalString {
     squeak_cached_freq: f32,
     squeak_cached_q: f32,
     squeak_r: f32,
-    squeak_a1: f32,
+    squeak_w1: f32,
+    squeak_c1: f32,
+    squeak_s1: f32,
     squeak_a2: f32,
+    squeak_r2: f32,
+    squeak_w2: f32,
+    squeak_c2: f32,
+    squeak_s2: f32,
+    squeak_a2_2: f32,
+    lift_lp_a: f32,
     // Incremental pitch/coupling/decay caches (100% block-size invariant; Taylor-exact within ±2 cents)
     cache_pitch_valid: bool,
     cached_pitch: f32,
@@ -291,13 +300,26 @@ pub struct PhysicalString {
     cached_tau_lp_y: f32,
     cached_tau_lp_x: f32,
 
-    // String squeak (wound string finger slide noise) bandpass state
+    // String squeak (sweeping 2-formant wound-string finger slide noise) state
     squeak_env: f32,
     squeak_smooth: f32,
+    squeak_sweep: f32,
     squeak_bp_y1: f32,
     squeak_bp_y2: f32,
     squeak_bp_x1: f32,
     squeak_bp_x2: f32,
+    squeak2_bp_y1: f32,
+    squeak2_bp_y2: f32,
+    squeak2_bp_x1: f32,
+    squeak2_bp_x2: f32,
+
+    // Left-hand chord-change open-string micro-touch release puff (C1-smooth raised cosine)
+    lift_samples: u32,
+    lift_total: u32,
+    lift_amp: f32,
+    lift_phase: f32,
+    lift_phase_inc: f32,
+    lift_lp_state: f32,
 
     // C1-continuous crossfade-out tail when re-plucking a vibrating string at a new fret (zero click / zero kink)
     prev_bridge_out: f32,
@@ -386,6 +408,7 @@ impl PhysicalString {
             pluck_count: 0,
             exc_amp_y: 0.0,
             exc_amp_x: 0.0,
+            exc_polarity: 1.0,
             exc_pick_pos: 0.20,
             exc_comb_depth: 0.88,
             exc_lpf_a: 0.5,
@@ -439,8 +462,16 @@ impl PhysicalString {
             squeak_cached_freq: -1.0,
             squeak_cached_q: -1.0,
             squeak_r: 0.94,
-            squeak_a1: -1.7,
+            squeak_w1: 0.30,
+            squeak_c1: 0.955,
+            squeak_s1: 0.295,
             squeak_a2: 0.8836,
+            squeak_r2: 0.93,
+            squeak_w2: 0.48,
+            squeak_c2: 0.887,
+            squeak_s2: 0.462,
+            squeak_a2_2: 0.8649,
+            lift_lp_a: 0.89,
             cache_pitch_valid: false,
             cached_pitch: 64.0,
             cached_f0_y: 329.62756,
@@ -462,10 +493,21 @@ impl PhysicalString {
             cached_tau_lp_x: 0.0,
             squeak_env: 0.0,
             squeak_smooth: 0.0,
+            squeak_sweep: 0.0,
             squeak_bp_y1: 0.0,
             squeak_bp_y2: 0.0,
             squeak_bp_x1: 0.0,
             squeak_bp_x2: 0.0,
+            squeak2_bp_y1: 0.0,
+            squeak2_bp_y2: 0.0,
+            squeak2_bp_x1: 0.0,
+            squeak2_bp_x2: 0.0,
+            lift_samples: 0,
+            lift_total: 1,
+            lift_amp: 0.0,
+            lift_phase: 0.0,
+            lift_phase_inc: 0.02,
+            lift_lp_state: 0.0,
             prev_bridge_out: 0.0,
             prev_bridge_out2: 0.0,
             xfade_tail: 0.0,
@@ -512,6 +554,7 @@ impl PhysicalString {
         self.buzz_a2 = r_bz * r_bz;
         self.squeak_cached_freq = -1.0;
         self.squeak_cached_q = -1.0;
+        self.lift_lp_a = one_pole_coeff(880.0, sr);
         self.cached_fret_stiff = compute_fret_stiff(self.current_fret);
         self.cache_pitch_valid = false;
         self.cached_tf_y = -1.0;
@@ -594,10 +637,21 @@ impl PhysicalString {
         self.buzz_bp_y2 = 0.0;
         self.squeak_env = 0.0;
         self.squeak_smooth = 0.0;
+        self.squeak_sweep = 0.0;
         self.squeak_bp_y1 = 0.0;
         self.squeak_bp_y2 = 0.0;
         self.squeak_bp_x1 = 0.0;
         self.squeak_bp_x2 = 0.0;
+        self.squeak2_bp_y1 = 0.0;
+        self.squeak2_bp_y2 = 0.0;
+        self.squeak2_bp_x1 = 0.0;
+        self.squeak2_bp_x2 = 0.0;
+        self.lift_samples = 0;
+        self.lift_total = 1;
+        self.lift_amp = 0.0;
+        self.lift_phase = 0.0;
+        self.lift_lp_state = 0.0;
+        self.exc_polarity = 1.0;
         self.prev_bridge_out = 0.0;
         self.prev_bridge_out2 = 0.0;
         self.xfade_tail = 0.0;
@@ -999,7 +1053,13 @@ impl PhysicalString {
             + (exc_prof.pick_pulse_ms_hard - exc_prof.pick_pulse_ms_soft) * eff_hardness)
             * gauge_pulse_scale;
         let finger_ms = exc_prof.finger_pulse_ms * (0.56 + 0.44 * str_prof.wound_factor) * pulse_jitter;
-        let pulse_ms = pick_ms * (1.0 - finger_amt) + finger_ms * finger_amt;
+        // Down vs Upstroke physical asymmetry: upstrokes invert initial string deflection polarity
+        // and present a slightly narrower, crisper pick-edge contact width on treble sweeps.
+        let is_upstroke = p.pick_direction == PickDirection::Up;
+        self.exc_polarity = if is_upstroke { -1.0 } else { 1.0 };
+        let up_width_scale = if is_upstroke && finger_amt < 0.4 { 0.89 } else { 1.0 };
+        let up_bright_scale = if is_upstroke && finger_amt < 0.4 { 1.06 } else { 1.0 };
+        let pulse_ms = (pick_ms * (1.0 - finger_amt) + finger_ms * finger_amt) * up_width_scale;
 
         let pick_lpf = if is_classical_nylon {
             (exc_prof.pick_lpf_hz_soft * 0.85)
@@ -1025,7 +1085,8 @@ impl PhysicalString {
             * fret_warmth
             * plain_sparkle
             * pm_bite
-            * lpf_micro;
+            * lpf_micro
+            * up_bright_scale;
 
         // Polarization split with slight organic per-note attack-angle variation
         let mut y_ratio = match p.pick_direction {
@@ -1052,13 +1113,15 @@ impl PhysicalString {
         // Dynamic pick/finger contact width comb depth with subtle p-i-m-a / pick-angle variation:
         // Hard narrow pick -> sharper comb notch (~0.93); wide fleshy finger -> gentler notch (~0.68);
         // Natural harmonics use an open bell-like excitation (0.58) with subtle node-touch air whisper.
-        let pick_comb = 0.84 + 0.09 * eff_hardness;
+        let pick_comb = 0.84 + 0.09 * eff_hardness + if is_upstroke && finger_amt < 0.4 { 0.02 } else { 0.0 };
         let comb_micro = finger_cycle * 0.035 * finger_amt + angle_var * 0.025;
         self.exc_comb_depth = if p.articulation == Articulation::Harmonic {
             0.58
         } else {
             clamp(pick_comb * (1.0 - finger_amt) + 0.68 * finger_amt + comb_micro, 0.60, 0.94)
         };
+        self.lift_samples = 0;
+        self.lift_amp = 0.0;
 
         // Brush / Dead note / Palm mute adjust excitation envelope & body percussion
         if self.is_dead_or_brush {
@@ -1187,6 +1250,7 @@ impl PhysicalString {
                     0.0,
                     0.16,
                 );
+                self.squeak_sweep = clamp(((new_fret - prev_fret) as f32) * 0.022, -0.14, 0.14);
             }
         }
         self.exc_lpf_state = 0.0;
@@ -1204,11 +1268,22 @@ impl PhysicalString {
             self.let_ring = true;
         } else if !self.let_ring {
             self.symp_muted = true;
-            // Subtle left-hand finger-lift micro-whisper on brisk releases of fretted wound strings
-            if self.current_fret > 0 && self.string_index >= 2 && self.energy_env > 0.025 && rvel > 0.35 {
-                let wound_w = if self.string_index == 2 { 0.55 } else { 1.0 };
-                let lift_noise = clamp(self.energy_env * 0.9, 0.0, 0.20) * (rvel - 0.30) * wound_w * 0.14;
-                self.squeak_env = clamp(self.squeak_env + lift_noise, 0.0, 0.12);
+            // Subtle left-hand finger-lift micro-whisper & damped open-string touch puff ("po")
+            // on chord-change releases of fretted strings (C1-smooth raised-cosine -> zero clicks!)
+            if self.current_fret > 0 && self.energy_env > 0.012 && rvel > 0.25 {
+                if self.string_index >= 2 && self.energy_env > 0.025 && rvel > 0.35 {
+                    let wound_w = if self.string_index == 2 { 0.55 } else { 1.0 };
+                    let lift_noise = clamp(self.energy_env * 0.9, 0.0, 0.20) * (rvel - 0.30) * wound_w * 0.14;
+                    self.squeak_env = clamp(self.squeak_env + lift_noise, 0.0, 0.12);
+                    self.squeak_sweep = -0.07;
+                }
+                let lift_dur = ((self.sample_rate * 0.014) as u32).clamp(96, 1600);
+                self.lift_samples = lift_dur;
+                self.lift_total = lift_dur;
+                self.lift_amp = clamp(self.energy_env * 0.24, 0.0, 0.036) * clamp(rvel, 0.30, 1.0);
+                self.lift_phase = 0.0;
+                self.lift_phase_inc = TWO_PI * midi_to_hz(self.base_pitch) / self.sample_rate;
+                self.pending_body_tap += 0.06 * self.lift_amp;
             }
         }
     }
@@ -1401,6 +1476,8 @@ impl PhysicalString {
         if !self.has_energy {
             if abs_f32(eff_symp) < 1e-6
                 && self.squeak_env < 1e-5
+                && self.lift_samples == 0
+                && abs_f32(self.lift_lp_state) < 1e-6
                 && abs_f32(self.xfade_tail) < 1e-6
                 && abs_f32(self.xfade_vel) < 1e-6
                 && abs_f32(self.exc_air_lp_state) < 1e-6
@@ -1436,6 +1513,7 @@ impl PhysicalString {
                                 0.0,
                                 0.55,
                             );
+                            self.squeak_sweep = if diff > 0.0 { 0.11 } else { -0.11 };
                         }
                     }
                 }
@@ -2089,8 +2167,8 @@ impl PhysicalString {
                 comb_out
             };
 
-            exc_y = final_exc * self.exc_amp_y;
-            exc_x = final_exc * self.exc_amp_x;
+            exc_y = final_exc * self.exc_amp_y * self.exc_polarity;
+            exc_x = final_exc * self.exc_amp_x * (if self.exc_polarity < 0.0 { -0.75 } else { 1.0 });
         } else {
             if self.comb_dirty_samples > 0 {
                 self.comb_buf[self.comb_write] = 0.0;
@@ -2153,38 +2231,90 @@ impl PhysicalString {
         self.energy_env = sanitize(self.energy_env + (self.energy_sq_lp - self.energy_env) * self.env_alpha);
         self.age_samples = self.age_samples.saturating_add(1);
 
-        // Subtle, natural broad-Q wound-string finger squeak with C1-smooth ~3.8 ms attack ramp
-        // (eliminates sharp 1-sample bandpass onset "ji" bursts on chord changes & note releases!)
+        // Sweeping 2-formant wound-string finger squeak (~2.3 kHz + ~3.7 kHz) with C1-smooth ~3.8 ms attack ramp:
+        // Both formants glide smoothly with slide direction/speed (zero per-sample trig via 2nd-order cos Taylor!).
         let mut squeak_out = 0.0f32;
         if (self.squeak_env > 1e-4 || self.squeak_smooth > 1e-4) && gp.squeak_level > 0.001 {
             self.squeak_smooth = sanitize(self.squeak_smooth + (self.squeak_env - self.squeak_smooth) * self.hf_slew);
             if self.squeak_cached_freq != exc_prof.squeak_freq_hz || self.squeak_cached_q != exc_prof.squeak_q {
-                let f_sq = clamp(
-                    exc_prof.squeak_freq_hz * (0.86 + 0.03 * (self.string_index as f32)),
-                    1400.0,
-                    self.sample_rate * 0.35,
-                );
-                let q_soft = clamp(exc_prof.squeak_q * 0.52, 2.5, 5.0);
-                let r_sq = clamp(exp_f32(-PI * f_sq / (q_soft * self.sample_rate)), 0.0, 0.990);
-                self.squeak_r = r_sq;
-                self.squeak_a1 = -2.0 * r_sq * cos_f32(TWO_PI * f_sq / self.sample_rate);
-                self.squeak_a2 = r_sq * r_sq;
+                let s_idx = self.string_index as f32;
+                let f1 = clamp(exc_prof.squeak_freq_hz * (0.70 + 0.025 * s_idx), 1400.0, self.sample_rate * 0.30);
+                let f2 = clamp(exc_prof.squeak_freq_hz * (1.14 + 0.030 * s_idx), 2200.0, self.sample_rate * 0.38);
+                let q1 = clamp(exc_prof.squeak_q * 0.48, 2.8, 4.6);
+                let q2 = clamp(exc_prof.squeak_q * 0.54, 3.2, 5.2);
+                let r1 = clamp(exp_f32(-PI * f1 / (q1 * self.sample_rate)), 0.0, 0.990);
+                let r2 = clamp(exp_f32(-PI * f2 / (q2 * self.sample_rate)), 0.0, 0.990);
+                let w1 = TWO_PI * f1 / self.sample_rate;
+                let w2 = TWO_PI * f2 / self.sample_rate;
+                self.squeak_r = r1;
+                self.squeak_w1 = w1;
+                self.squeak_c1 = cos_f32(w1);
+                self.squeak_s1 = sin_f32(w1);
+                self.squeak_a2 = r1 * r1;
+                self.squeak_r2 = r2;
+                self.squeak_w2 = w2;
+                self.squeak_c2 = cos_f32(w2);
+                self.squeak_s2 = sin_f32(w2);
+                self.squeak_a2_2 = r2 * r2;
                 self.squeak_cached_freq = exc_prof.squeak_freq_hz;
                 self.squeak_cached_q = exc_prof.squeak_q;
             }
-            let r_sq = self.squeak_r;
-            let a1_sq = self.squeak_a1;
-            let a2_sq = self.squeak_a2;
-            let n = rng.next_bipolar() * self.squeak_smooth * gp.squeak_level * 0.028;
-            let y_sq = (1.0 - r_sq) * (n - self.squeak_bp_x2) - a1_sq * self.squeak_bp_y1 - a2_sq * self.squeak_bp_y2;
+            let sw = self.squeak_sweep;
+            let dw1 = self.squeak_w1 * sw;
+            let cos1 = self.squeak_c1 * (1.0 - 0.5 * dw1 * dw1) - self.squeak_s1 * dw1;
+            let a1_1 = -2.0 * self.squeak_r * cos1;
+            let dw2 = self.squeak_w2 * sw * 1.15;
+            let cos2 = self.squeak_c2 * (1.0 - 0.5 * dw2 * dw2) - self.squeak_s2 * dw2;
+            let a1_2 = -2.0 * self.squeak_r2 * cos2;
+
+            let n_base = rng.next_bipolar() * self.squeak_smooth * gp.squeak_level;
+            let n1 = n_base * 0.021;
+            let y1 = (1.0 - self.squeak_r) * (n1 - self.squeak_bp_x2)
+                - a1_1 * self.squeak_bp_y1
+                - self.squeak_a2 * self.squeak_bp_y2;
             self.squeak_bp_x2 = self.squeak_bp_x1;
-            self.squeak_bp_x1 = n;
+            self.squeak_bp_x1 = n1;
             self.squeak_bp_y2 = self.squeak_bp_y1;
-            self.squeak_bp_y1 = sanitize(y_sq);
-            squeak_out = self.squeak_bp_y1;
+            self.squeak_bp_y1 = sanitize(y1);
+
+            let n2 = n_base * 0.015;
+            let y2 = (1.0 - self.squeak_r2) * (n2 - self.squeak2_bp_x2)
+                - a1_2 * self.squeak2_bp_y1
+                - self.squeak_a2_2 * self.squeak2_bp_y2;
+            self.squeak2_bp_x2 = self.squeak2_bp_x1;
+            self.squeak2_bp_x1 = n2;
+            self.squeak2_bp_y2 = self.squeak2_bp_y1;
+            self.squeak2_bp_y1 = sanitize(y2);
+
+            squeak_out = self.squeak_bp_y1 + self.squeak2_bp_y1;
             self.squeak_env *= self.squeak_decay;
+            self.squeak_sweep *= self.squeak_decay;
         } else {
             self.squeak_smooth = 0.0;
+            self.squeak_sweep = 0.0;
+        }
+
+        // Left-hand chord-change open-string micro-touch release puff (C1-smooth raised-cosine)
+        let mut lift_out = 0.0f32;
+        if self.lift_samples > 0 {
+            let total = (self.lift_total as f32).max(1.0);
+            let elapsed = total - (self.lift_samples as f32);
+            let u = (elapsed + 0.5) / total;
+            let win = sin_f32(PI * u);
+            let raw_lift = (sin_f32(self.lift_phase) + 0.30 * sin_f32(self.lift_phase * 2.0))
+                * win
+                * win
+                * self.lift_amp;
+            self.lift_phase += self.lift_phase_inc;
+            if self.lift_phase >= TWO_PI {
+                self.lift_phase -= TWO_PI;
+            }
+            self.lift_lp_state = sanitize((1.0 - self.lift_lp_a) * raw_lift + self.lift_lp_a * self.lift_lp_state);
+            lift_out = self.lift_lp_state;
+            self.lift_samples -= 1;
+        } else if abs_f32(self.lift_lp_state) > 1e-6 {
+            self.lift_lp_state = sanitize(self.lift_lp_state * self.lift_lp_a);
+            lift_out = self.lift_lp_state;
         }
 
         // Auto-sleep when decayed below -110 dB (only clear once both string and fade tails are completely quiet)
@@ -2193,6 +2323,8 @@ impl PhysicalString {
             && self.energy_env < 1e-5
             && abs_f32(self.xfade_tail) < 1e-6
             && self.squeak_env < 1e-5
+            && self.lift_samples == 0
+            && abs_f32(self.lift_lp_state) < 1e-6
         {
             self.quiet_samples += 1;
             if self.quiet_samples > (self.sample_rate * 0.12) as u32 {
@@ -2282,7 +2414,7 @@ impl PhysicalString {
             self.energy_sq_lp = 0.0;
             self.energy_env = 0.0;
         }
-        let bridge_force = raw_bridge + fade_tail + squeak_out + buzz_out + airborne_pick;
+        let bridge_force = raw_bridge + fade_tail + squeak_out + buzz_out + airborne_pick + lift_out;
 
         let tap = self.pending_body_tap;
         self.pending_body_tap *= self.tap_decay;
