@@ -1,43 +1,43 @@
 # GuitarPhys
 
-Physical-modeling 6-string acoustic guitar synthesizer (`v0.1.4`) built in `#![no_std]` Rust (`wasm32-unknown-unknown` + `simd128`) conforming to **soraotoDSL Plugin ABI 1.0 (`soraoto.plugin.v1`)**, shared across `soraoto_dsl` and `vscode-guitar-dsl` (and designed for future integration into a Rust `SuperSynth`).
+`#![no_std]` Rust（`wasm32-unknown-unknown` + `simd128`）で実装された 6 弦物理モデリング・アコースティックギター音源（`v0.1.4`）。**soraotoDSL Plugin ABI 1.0 (`soraoto.plugin.v1`)** に準拠し、`soraoto_dsl` と `vscode-guitar-dsl` の双方で動作します（将来的な Rust 製 `SuperSynth` への組み込みも想定した ABI 非依存コア設計）。
 
-## Key Capabilities
+## 主な特徴
 
-- **6-String Dual-Polarization Waveguide**: Vertical (`y`) & horizontal (`x`) rings with 3rd-order Lagrange fractional delay, 3-band passive loss (broadband + 2-stage LPF + symmetric 3-tap $f^2$ friction FIR), hybrid 1st/2nd-order dispersion APF with sub-cent pitch compensation, band-limited phantom harmonics, 2-stage finger-to-nail exciter, sweeping 2-formant string squeak, and $C^1$ fret buzz & crossfade transitions.
-- **Bidirectional Body Coupling & Tonewood-Switched 128 ms Body IRs**: Cross-string bridge bus + passive bidirectional Helmholtz A0 / T(1,1) resonators, zero-latency 6144-tap (128.0 ms @ 48 kHz) stereo Body IR partitioned convolution (`simd128` FIR + 256-pt Overlap-Save FFT) with **8 dedicated IRs** (4 guitar models × Rosewood / Mahogany), and Phosphor Bronze / 80-20 Bronze string alloy modeling.
-- **Dual-Mic Capture & 8ch Studio Room**: Soundhole proximity shelf, frequency-dependent $>260\,\text{Hz}$ ITD, 3-stage Schroeder diffuser, comb-free booth early reflections, modulated 8-channel unitary Walsh-Hadamard FDN, true-RMS optical leveler, transparent peak limiter, and $C^1$ soft safety ceiling.
-- **37 Parameters / 10 Factory Presets / 15 Articulations**: 4 base models (Dreadnought, Fingerstyle OM, Bright Pick, Nylon Classical) plus 2×2 Rosewood/Mahogany × Phosphor/80-20 Bronze presets, human chord-strumming engine, 0 host imports, bit-exact determinism, and block-size invariance.
+- **6 弦デュアル偏波デジタルウェーブガイド**: 表板垂直（$y$）・水平（$x$）の 2 偏波リングバッファ、4 点 3 次ラグランジュ分数遅延、3 帯域受動損失（広帯域放射損失＋2 段 LPF＋対称 3 タップ $f^2$ 摩擦 FIR）、ハイブリッド 1 次/2 次分散オールパスフィルタとサブセント音程補償、帯域制限ファントム倍音、2 段階「指腹→爪」励振、スイープ 2 フォルマント指擦れ音、$C^1$ 連続フレットビビり＆クロスフェード遷移を搭載。
+- **双方向ボディ連成 ＆ トーンウッド切替 128 ms Body IR**: 自己帰還除外型の弦間ブリッジ共鳴バスとパッシブ双方向 Helmholtz A0 / T(1,1) 共振器、ゼロレイテンシ 6144-tap（128.0 ms @ 48 kHz）ステレオ Body IR 分割畳み込み（`simd128` FIR + 256 点 Overlap-Save FFT）、**計 8 本の専用 IR**（4 モデル × Rosewood / Mahogany）、および Phosphor Bronze / 80-20 Bronze 弦素材モデルを搭載。
+- **周波数依存デュアルマイク収音 ＆ 8ch スタジオルーム**: サウンドホール側 185 Hz 近接効果ローシェルフ、$>260\,\text{Hz}$ 帯域限定 ITD、3 段 Schroeder ディフューザ、コムレス初期反射（ER）、変調 8ch 直交 Walsh-Hadamard FDN、ステレオリンク True-RMS オプティカルレベラー、透明ピークリミッタ、$C^1$ ソフトシーリングを内蔵。
+- **37 パラメータ / 10 ファクトリプリセット / 15 アーティキュレーション**: 4 つの物理ベースモデル（Dreadnought / Fingerstyle OM / Bright Pick / Nylon Classical）に加え、Rosewood・Mahogany × Phosphor・80/20 Bronze の 2×2 プリセット、ヒューマン・コードストロークエンジン、ホストインポート 0、完全ビット決定性、ブロックサイズ不変性を実現。
 
-## Documentation
+## ドキュメント
 
-- **[Documentation Index](docs/README.md)**: Guide to all documents and canonical metadata sources.
-- **[Audio Engine Specification](docs/specs/audio-engine-spec.md)**: Formal ABI & functional specification — 4 models, 10 factory presets, tunings, enum identifier definitions, all 37 parameters, 15 articulations, and automated QA gates.
-- **[Physical Model & Math Specification](docs/specs/physical-model-spec.md)**: Physical-modeling architecture diagrams (system / single string / body & room) and complete mathematical equations for waveguides, coupling, Body IR synthesis, dual-mic capture, 8ch FDN, dynamics, and human strumming.
-- **[DSP Implementation & Optimization Design](docs/design/dsp-architecture.md)**: Crate responsibilities, `#![no_std]` zero-heap memory layout, WASM ABI 1.0 lifecycle & 1 MiB LIFO arena, `simd128` vectorization, caching, and metadata/Body IR generation pipelines.
+- **[ドキュメント目次](docs/README.md)**: 全ドキュメントの構成と正本（Single Source of Truth）一覧。
+- **[音源仕様書](docs/specs/audio-engine-spec.md)**: ABI 1.0 非機能仕様、4 モデル・10 ファクトリプリセット、チューニング、Enum 識別子定義、全 37 パラメータ、15 アーティキュレーション、自動検証基準。
+- **[物理モデル・数理仕様書](docs/specs/physical-model-spec.md)**: 物理モデル全体／単一弦／ボディ＆ルームのアーキテクチャ図（Mermaid）と、ウェーブガイド・連成・Body IR 合成・デュアルマイク・8ch FDN・ダイナミクス・ストロークの全数理式。
+- **[実装・最適化設計書](docs/design/dsp-architecture.md)**: クレート責務分離、`#![no_std]` ゼロヒープ固定メモリ設計、WASM ABI 1.0 ライフサイクルと 1 MiB LIFO アリーナ、`simd128` 最適化、キャッシュ戦略、メタデータ＆Body IR 生成パイプライン。
 
-## Workspace Layout
+## ワークスペース構成
 
-- `crates/soraoto-plugin-abi`: `#![no_std]` ABI 1.0 `repr(C)` structs, deterministic CBOR codec, and LIFO fixed arena allocator.
-- `crates/guitar-phys-core`: `#![no_std]` ABI-independent 6-string physical guitar engine (`GuitarEngine`), dual-polarization waveguides, zero-latency 6144-tap stereo Body IR convolver, 8ch Hadamard FDN room, and human strum planner.
-- `crates/guitar-phys-wasm`: Zero-import Core Wasm `cdylib` exporting the 14 `soraoto_plugin_*` ABI entry points.
-- `crates/guitar-phys-cli`: Native 48 kHz 16-bit (TPDF-dithered) stereo WAV renderer (including `.guitardsl` acoustic guitar duo song renderer) for auditioning and acoustic verification.
-- `metadata/`: Canonical `descriptor.json`, `interface.soraoto`, and `presets.json`.
-- `docs/`: Audio engine spec (`docs/specs/audio-engine-spec.md`), physical-model & math spec (`docs/specs/physical-model-spec.md`), implementation design (`docs/design/dsp-architecture.md`), and index (`docs/README.md`).
-- `tools/`: Metadata/CBOR/Rust profile generator (`generate_metadata.py`), causal minimum-phase 6144-tap Body IR generator (`generate_body_irs.py`), WASM custom-section embedder (`append_custom_sections.py`), and 9-category WAV noise audit (`analyze_samples.py --check`).
-- `tests/wasm/`: Node.js WASM ABI 1.0 conformance, 10-preset render, and determinism tests.
+- `crates/soraoto-plugin-abi`: `#![no_std]` ABI 1.0 `repr(C)` 構造体、決定論的 CBOR コーデック、LIFO 固定アリーナアロケータ。
+- `crates/guitar-phys-core`: `#![no_std]` ABI 非依存の 6 弦物理ギター DSP エンジン（`GuitarEngine`）、デュアル偏波ウェーブガイド、ゼロレイテンシ 6144-tap ステレオ Body IR コンボルバ、8ch Hadamard FDN ルーム、ヒューマン・ストローク計画エンジン。
+- `crates/guitar-phys-wasm`: 14 個の `soraoto_plugin_*` ABI エントリポイントを公開するゼロインポート Core Wasm `cdylib`。
+- `crates/guitar-phys-cli`: 試聴・音響検証用のネイティブ 48 kHz 16-bit（TPDF ディザ付き）ステレオ WAV レンダラ（`.guitardsl` アコースティックギターデュオ演奏対応）。
+- `metadata/`: 仕様正本（`descriptor.json`, `interface.soraoto`, `presets.json`）。
+- `docs/`: 音源仕様書（`docs/specs/audio-engine-spec.md`）、物理モデル・数理仕様書（`docs/specs/physical-model-spec.md`）、実装・最適化設計書（`docs/design/dsp-architecture.md`）、目次（`docs/README.md`）。
+- `tools/`: メタデータ／CBOR／Rust プロファイル生成（`generate_metadata.py`）、因果最小位相 6144-tap Body IR 合成（`generate_body_irs.py`）、WASM カスタムセクション埋込（`append_custom_sections.py`）、9 カテゴリ WAV ノイズ監査（`analyze_samples.py --check`）。
+- `tests/wasm/`: Node.js による WASM ABI 1.0 適合性・全 10 プリセット発音・ビット決定性テスト。
 
-## Quick Commands
+## クイックコマンド
 
 ```bash
-# 1. Generate CBOR descriptor, Rust physical profiles, and 8x 6144-tap Body IRs
+# 1. CBOR Descriptor・Rust 物理プロファイル・8 本の 6144-tap Body IR を生成
 python3 tools/generate_metadata.py
 python3 tools/generate_body_irs.py
 
-# 2. Run native Rust unit & acoustic regression tests (33 tests)
+# 2. ネイティブ Rust ユニット＆音響回帰テストを実行（全 33 テスト）
 cargo test -p soraoto-plugin-abi -p guitar-phys-core
 
-# 3. Build Core Wasm (simd128, zero host imports) & embed custom sections
+# 3. Core Wasm（simd128・ホストインポート 0）をビルドしカスタムセクションを埋込
 cargo build -p guitar-phys-wasm --target wasm32-unknown-unknown --release
 python3 tools/append_custom_sections.py \
   --input target/wasm32-unknown-unknown/release/guitar_phys_wasm.wasm \
@@ -45,14 +45,14 @@ python3 tools/append_custom_sections.py \
   --descriptor target/generated/guitar-phys_descriptor.cbor \
   --interface metadata/interface.soraoto
 
-# 4. Run Node.js WASM ABI 1.0 conformance test
+# 4. Node.js WASM ABI 1.0 適合テストを実行
 node tests/wasm/abi-conformance.test.mjs
 
-# 5. Render demo WAV samples into samples_out/ and run 9-category noise audit
+# 5. デモ WAV サンプルを samples_out/ へレンダリングし、9 カテゴリノイズ監査を実行
 cargo run --release -p guitar-phys-cli
 python3 tools/analyze_samples.py --check
 
-# Render a specific .guitardsl file only (chords + melody acoustic guitar duo)
+# 特定の .guitardsl ファイルのみレンダリング（コード＋メロディのアコギデュオ）
 cargo run --release -p guitar-phys-cli -- \
   --song samples/sample_gozen0jino_page.guitardsl \
   --strum-speed 0.50 --strum-tempo-sync 0.70 --strum-vel-speed 0.60 \
