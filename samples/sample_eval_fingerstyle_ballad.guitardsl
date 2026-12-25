@@ -1,0 +1,36 @@
+title: Dynamic Fingerstyle Ballad (v1.0.0 Evaluation Song 1)
+artist: GuitarPhys Evaluation Suite
+tuning: Standard
+capo: 0
+key: G
+bpm: 76
+time: 4/4
+feel: straight
+measures_per_row: 4
+memo: OM Mahogany + Phosphor Bronze 向け評価曲。pp→ff のダイナミクス幅、130 Hz サイドチェイン HPF による低音非ポンピング、7F〜14F 高フレット音程精度、Hammer/Pull レガート、開放弦共鳴ハロー、Jot 8ch FDN ルームを検証。
+
+let arp_soft = 4.d.arp 8.d 8.u 4.d.arp 8.d 8.u
+let arp_flow = 2.d.arp 4.d.arp 8.d 8.u
+
+[Part A - Intimate Arpeggio]
+@dynamic: p
+| G6    | $arp_soft |
+| D/F#  | $arp_soft |
+| Em9   | $arp_soft |
+| Cadd9 | $arp_flow |
+mel: | r/8 b4/8 d5/8 f#5/8 d5/8 b4/8 g4/4 | r/8 a4/8 d5/8 e5/8 d5/8 a4/8 f#4/4 | r/8 b4/8 d5/8 f#5/8 e5/8 b4/8 g4/4 | r/8 c5/8 d5/8 e5/8 c5/4 b4/4 |
+
+[Part B - High-Fret Singing Melody & Legato]
+@dynamic: mf
+| Em7   | $arp_soft |
+| Am7   | $arp_soft |
+| Cadd9 | $arp_soft |
+| Dsus4 | $arp_flow |
+mel: | r/8 b4/8 d5/8 e5/8 d5/8 b4/8 g4/4 | r/8 a4/8 c5/8 e5/8 f#5/8 e5/8 d5/4 | r/8 g5/8 f#5/8 e5/8 d5/8 c5/8 b4/4 | a4/4 b4/8 d5/8 e5/4 d5/4 |
+
+@dynamic: f
+| G     | 4.d.arp 8.d 8.u 4.d.a 8.d 8.u |
+| D/F#  | 4.d.arp 8.d 8.u 4.d.a 8.d 8.u |
+| Em7   | 4.d.arp 8.d 8.u 4.d.a 8.d 8.u |
+| Cadd9 | 2.d.arp 2.d.fermata           ||
+mel: | b4/8 d5/8 e5/8 g5/8 f#5/8 e5/8 d5/4 | d5/8 e5/8 f#5/8 a5/8 g5/8 f#5/8 e5/4 | e5/8 f#5/8 g5/8 b5/8 a5/8 g5/8 f#5/4 | e5/4 d5/4 g5/2 |

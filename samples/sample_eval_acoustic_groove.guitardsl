@@ -1,0 +1,38 @@
+title: Acoustic Groove & Percussion (v1.0.0 Evaluation Song 2)
+artist: GuitarPhys Evaluation Suite
+tuning: Standard
+capo: 0
+key: Em
+bpm: 112
+time: 4/4
+feel: straight
+measures_per_row: 4
+memo: Dreadnought Rosewood + 80/20 Bronze 向け評価曲。パームミュート16ビート、同フレット高速再ピッキング（2フェーズ接触ダンプ）、巻弦マイクロ・チャープ、強奏張力ピッチグライド、バレーコードチェンジ離弦パフを検証。
+
+let pm_groove    = 8.d.pm 8.d.pm 16.d.pm 16.u.pm 8.d.a 8.d 16.d 16.u 8.d.pm 8.u
+let chorus_16    = 4.d.a 8.d 16.d 16.u 8.d.a 16.d 16.u 8.d 8.u
+let chorus_drive = 8.d.a 16.d 16.u 8.d 8.u 8.d.a 16.d 16.u 8.d 8.u
+
+[Part A - Palm Mute 16th Groove]
+@dynamic: mf
+| Em7   | $pm_groove |
+| G     | $pm_groove |
+| Cadd9 | $pm_groove |
+| Dadd9 | $pm_groove |
+mel: | e4/8 g4/8 b4/8 g4/8 e4/4 r/4 | g4/8 b4/8 d5/8 b4/8 g4/4 r/4 | c5/8 b4/8 g4/8 e4/8 g4/4 r/4 | d5/8 c5/8 a4/8 f#4/8 a4/4 r/4 |
+
+[Part B - Energetic 16th Chorus & Barre Shift]
+@dynamic: f
+| Em7   | $chorus_16    |
+| G     | $chorus_drive |
+| Bm7   | $chorus_16    |
+| Cadd9 | $chorus_drive |
+mel: | e5/8 d5/8 b4/8 g4/8 b4/8 d5/8 e5/4 | g5/8 f#5/8 d5/8 b4/8 d5/8 e5/8 g5/4 | f#5/8 e5/8 d5/8 b4/8 d5/8 e5/8 f#5/4 | e5/8 d5/8 c5/8 g4/8 c5/8 d5/8 e5/4 |
+
+[Part C - Slide Lick & Final Ring]
+@dynamic: f
+| Em7   | $chorus_drive |
+| G     | $chorus_drive |
+| Dadd9 | $chorus_16    |
+| Em7   | 2.d.a 2.d.fermata ||
+mel: | e4/8 g4/8 a4/8 b4/8 d5/8 b4/8 a4/8 g4/8 | b4/8 d5/8 e5/8 g5/8 e5/8 d5/8 b4/4 | d5/8 e5/8 f#5/8 a5/8 f#5/8 e5/8 d5/4 | e5/2 r/2 |

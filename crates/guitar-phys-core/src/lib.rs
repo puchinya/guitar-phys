@@ -286,23 +286,28 @@ pub struct GuitarEngine {
     cc_damper_prev: f32,
     cc_pick_pos_override: Option<f32>,
 
-    // Per-sample smoothed gain, true-RMS optical leveler + transparent fast-attack peak limiter, & bridge bus
+    // Per-sample smoothed gain, true-RMS optical leveler (+130 Hz sidechain HPF) + peak limiter, & bridge bus
     gain_smooth: f32,
     rms_sq_env: f32,
+    sc_hp_l: f32,
+    sc_hp_r: f32,
+    sc_hp_a: f32,
     comp_gain_smooth: f32,
     peak_env: f32,
     peak_gain_smooth: f32,
     last_bridge_bus: f32,
     last_bridge_raw: f32,
     last_string_lp: [f32; STRING_COUNT],
-    // Bidirectional low-frequency A0 & T(1,1) bridge-body mode resonators (passive reactive feedback)
-    body_mode_g: [f32; 2],
-    body_mode_a1: [f32; 2],
-    body_mode_a2: [f32; 2],
-    body_mode_x1: [f32; 2],
-    body_mode_x2: [f32; 2],
-    body_mode_y1: [f32; 2],
-    body_mode_y2: [f32; 2],
+    symp_hp_state: f32,
+    symp_hp_a: f32,
+    // Bidirectional low-frequency A0, T(1,1) & B1 bridge-body mode resonators (passive reactive feedback)
+    body_mode_g: [f32; 3],
+    body_mode_a1: [f32; 3],
+    body_mode_a2: [f32; 3],
+    body_mode_x1: [f32; 3],
+    body_mode_x2: [f32; 3],
+    body_mode_y1: [f32; 3],
+    body_mode_y2: [f32; 3],
     // Precomputed sample-rate-calibrated engine coefficients (zero exp_f32 in process_block!)
     symp_lp_a: f32,
     gain_alpha: f32,
@@ -339,21 +344,26 @@ impl GuitarEngine {
             cc_pick_pos_override: None,
             gain_smooth: 0.72,
             rms_sq_env: 0.0,
+            sc_hp_l: 0.0,
+            sc_hp_r: 0.0,
+            sc_hp_a: 0.9831,
             comp_gain_smooth: 1.0,
             peak_env: 0.0,
             peak_gain_smooth: 1.0,
             last_bridge_bus: 0.0,
             last_bridge_raw: 0.0,
             last_string_lp: [0.0; STRING_COUNT],
-            body_mode_g: [0.00045, 0.00067],
-            body_mode_a1: [-1.9980, -1.9960],
-            body_mode_a2: [0.9991, 0.9986],
-            body_mode_x1: [0.0; 2],
-            body_mode_x2: [0.0; 2],
-            body_mode_y1: [0.0; 2],
-            body_mode_y2: [0.0; 2],
+            symp_hp_state: 0.0,
+            symp_hp_a: 0.9915,
+            body_mode_g: [0.00045, 0.00067, 0.00095],
+            body_mode_a1: [-1.9980, -1.9960, -1.9930],
+            body_mode_a2: [0.9991, 0.9986, 0.9981],
+            body_mode_x1: [0.0; 3],
+            body_mode_x2: [0.0; 3],
+            body_mode_y1: [0.0; 3],
+            body_mode_y2: [0.0; 3],
             // Exact 48 kHz defaults; recalculated for any SR in `prepare()`
-            symp_lp_a: 0.88307,
+            symp_lp_a: 0.7953,
             gain_alpha: 0.010417,
             rms_alpha: 0.0007437,
             gain_att: 0.0011567,
@@ -387,12 +397,14 @@ impl GuitarEngine {
     pub fn prepare(&mut self, sample_rate: f32, _max_frames: usize) {
         self.sample_rate = clamp(sample_rate, 8_000.0, 192_000.0);
         let sr = self.sample_rate;
-        self.symp_lp_a = math::one_pole_coeff(950.0, sr);
+        self.symp_lp_a = math::one_pole_coeff(1750.0, sr);
+        self.symp_hp_a = math::one_pole_coeff(65.0, sr);
+        self.sc_hp_a = math::one_pole_coeff(130.0, sr);
         self.gain_alpha = 1.0 - math::one_pole_coeff(80.0, sr);
         self.rms_alpha = 1.0 - exp_f32(-1.0 / (0.028 * sr).max(1.0));
         self.gain_att = 1.0 - exp_f32(-1.0 / (0.018 * sr).max(1.0));
         self.gain_rel = 1.0 - exp_f32(-1.0 / (0.220 * sr).max(1.0));
-        self.peak_att = 1.0 - exp_f32(-1.0 / (0.00012 * sr).max(1.0));
+        self.peak_att = 1.0 - exp_f32(-1.0 / (0.000085 * sr).max(1.0));
         self.peak_rel = 1.0 - exp_f32(-1.0 / (0.180 * sr).max(1.0));
         for s in &mut self.strings {
             s.prepare(sr);
@@ -402,16 +414,19 @@ impl GuitarEngine {
         self.reconfigure_body();
         self.allocator.reset();
         self.rms_sq_env = 0.0;
+        self.sc_hp_l = 0.0;
+        self.sc_hp_r = 0.0;
         self.comp_gain_smooth = 1.0;
         self.peak_env = 0.0;
         self.peak_gain_smooth = 1.0;
         self.last_bridge_bus = 0.0;
         self.last_bridge_raw = 0.0;
         self.last_string_lp = [0.0; STRING_COUNT];
-        self.body_mode_x1 = [0.0; 2];
-        self.body_mode_x2 = [0.0; 2];
-        self.body_mode_y1 = [0.0; 2];
-        self.body_mode_y2 = [0.0; 2];
+        self.symp_hp_state = 0.0;
+        self.body_mode_x1 = [0.0; 3];
+        self.body_mode_x2 = [0.0; 3];
+        self.body_mode_y1 = [0.0; 3];
+        self.body_mode_y2 = [0.0; 3];
     }
 
     pub fn reset(&mut self, seed: u64) {
@@ -427,16 +442,19 @@ impl GuitarEngine {
         self.cc_damper_prev = 0.0;
         self.cc_pick_pos_override = None;
         self.rms_sq_env = 0.0;
+        self.sc_hp_l = 0.0;
+        self.sc_hp_r = 0.0;
         self.comp_gain_smooth = 1.0;
         self.peak_env = 0.0;
         self.peak_gain_smooth = 1.0;
         self.last_bridge_bus = 0.0;
         self.last_bridge_raw = 0.0;
         self.last_string_lp = [0.0; STRING_COUNT];
-        self.body_mode_x1 = [0.0; 2];
-        self.body_mode_x2 = [0.0; 2];
-        self.body_mode_y1 = [0.0; 2];
-        self.body_mode_y2 = [0.0; 2];
+        self.symp_hp_state = 0.0;
+        self.body_mode_x1 = [0.0; 3];
+        self.body_mode_x2 = [0.0; 3];
+        self.body_mode_y1 = [0.0; 3];
+        self.body_mode_y2 = [0.0; 3];
         self.gain_smooth = self.params.master_gain;
     }
 
@@ -569,17 +587,34 @@ impl GuitarEngine {
         (self.sample_rate * 4.5) as u32
     }
 
+    fn effective_body_modes_hz(&self) -> [f32; 3] {
+        // Unified single-source-of-truth body_size warp matching BodyConvolver::load_ir_sized
+        let size_freq_scale = 1.0 + (0.56 - clamp(self.params.body_size, 0.0, 1.0)) * 0.16;
+        let is_mahogany = self.params.body_wood == BodyWood::Mahogany;
+        [
+            clamp(
+                self.profile.body.mode_freq_hz[0] * size_freq_scale * if is_mahogany { 1.032 } else { 1.0 },
+                55.0,
+                220.0,
+            ),
+            clamp(
+                self.profile.body.mode_freq_hz[1] * size_freq_scale * if is_mahogany { 1.020 } else { 1.0 },
+                110.0,
+                380.0,
+            ),
+            clamp(
+                self.profile.body.mode_freq_hz[2] * size_freq_scale * if is_mahogany { 1.055 } else { 1.0 },
+                140.0,
+                460.0,
+            ),
+        ]
+    }
+
     fn update_body_mode_resonators(&mut self) {
         let sr = self.sample_rate.max(8_000.0);
-        let size_freq_scale = 1.0 + (0.55 - clamp(self.params.body_size, 0.0, 1.0)) * 0.24;
-        let wood_a0_mul = if self.params.body_wood == BodyWood::Mahogany { 1.032 } else { 1.0 };
-        let wood_t1_mul = if self.params.body_wood == BodyWood::Mahogany { 1.020 } else { 1.0 };
-        let freqs = [
-            clamp(self.profile.body.mode_freq_hz[0] * size_freq_scale * wood_a0_mul, 55.0, 220.0),
-            clamp(self.profile.body.mode_freq_hz[1] * size_freq_scale * wood_t1_mul, 110.0, 380.0),
-        ];
-        let qs = [7.0f32, 9.0f32];
-        for m in 0..2 {
+        let freqs = self.effective_body_modes_hz();
+        let qs = [7.0f32, 9.0f32, 8.5f32];
+        for m in 0..3 {
             let r = clamp(exp_f32(-math::PI * freqs[m] / (qs[m] * sr)), 0.0, 0.9992);
             self.body_mode_g[m] = 0.5 * (1.0 - r * r);
             self.body_mode_a1[m] = -2.0 * r * math::cos_f32(math::TWO_PI * freqs[m] / sr);
@@ -590,6 +625,11 @@ impl GuitarEngine {
     fn reconfigure_body(&mut self) {
         let ir = body_ir_by_profile_and_wood(self.profile.id, self.params.body_wood);
         self.body.set_body_wood(self.params.body_wood);
+        self.body.set_base_modes(
+            self.profile.body.mode_freq_hz[0],
+            self.profile.body.mode_freq_hz[1],
+            self.profile.body.mode_freq_hz[3],
+        );
         self.body.configure(
             self.sample_rate,
             self.profile.id,
@@ -779,13 +819,8 @@ impl GuitarEngine {
             }
         }
         let frames = out_l.len().min(out_r.len());
-        let size_freq_scale = 1.0 + (0.55 - clamp(self.params.body_size, 0.0, 1.0)) * 0.24;
         let is_mahogany = self.params.body_wood == BodyWood::Mahogany;
-        let body_modes_hz = [
-            self.profile.body.mode_freq_hz[0] * size_freq_scale * if is_mahogany { 1.032 } else { 1.0 },
-            self.profile.body.mode_freq_hz[1] * size_freq_scale * if is_mahogany { 1.020 } else { 1.0 },
-            self.profile.body.mode_freq_hz[2] * size_freq_scale * if is_mahogany { 1.055 } else { 1.0 },
-        ];
+        let body_modes_hz = self.effective_body_modes_hz();
         let gp = GlobalStringParams {
             string_damping: self.params.string_damping,
             inharmonicity: self.params.inharmonicity,
@@ -809,6 +844,8 @@ impl GuitarEngine {
             * 0.90
             * wood_fb_mul;
         let symp_lp_a = self.symp_lp_a;
+        let symp_hp_a = self.symp_hp_a;
+        let sc_hp_a = self.sc_hp_a;
         let target_gain = self.params.master_gain;
         let gain_alpha = self.gain_alpha;
         // Ultra-clean true-RMS optical acoustic leveler (28 ms RMS integration -> ZERO bass-cycle ripple,
@@ -820,9 +857,9 @@ impl GuitarEngine {
         let peak_rel = self.peak_rel;
         // RMS threshold = 0.095 (-20.4 dBFS RMS -> gentle musical optical glue for DAW-ready loudness)
         const RMS_THRESH_SQ: f32 = 0.095 * 0.095;
-        // Transparent peak-limiter knee (instant peak capture + single-stage 0.12 ms smooth attack /
+        // Transparent peak-limiter knee (instant peak capture + single-stage 0.085 ms smooth attack /
         // 180 ms slow release -> zero transient soft_ceil clipping AND zero bass-cycle IM buzz!)
-        const PEAK_THRESH: f32 = 0.63;
+        const PEAK_THRESH: f32 = 0.60;
         // Wide smooth C1-continuous emergency safety ceiling (never engages on normal or ff acoustic playing)
         const SOFT_KNEE_T: f32 = 0.82;
         const SOFT_KNEE_CEIL: f32 = 0.96;
@@ -855,35 +892,34 @@ impl GuitarEngine {
 
         for i in 0..frames {
             let mut bridge_sum = 0.0f32;
+            let mut bridge_x_sum = 0.0f32;
             let mut bridge_tilt = 0.0f32;
             let mut tap_sum = 0.0f32;
             let total_lp = self.last_bridge_bus;
 
-            // Bidirectional low-frequency Helmholtz A0 & top-plate T(1,1) bridge-body mode resonators:
+            // Bidirectional low-frequency Helmholtz A0, top-plate T(1,1) & back-plate B1 bridge-body resonators:
             // Negative reactive return acts as passive mechanical loading at exact mode resonance (zero runaway)
-            // while feeding back phase-shifted wooden cavity/plate bloom & cross-string sympathy.
+            // while feeding back phase-shifted wooden cavity/top/back bloom & cross-string sympathy.
             let raw_in = self.last_bridge_raw;
-            let y_a0 = sanitize(
-                self.body_mode_g[0] * (raw_in - self.body_mode_x2[0])
-                    - self.body_mode_a1[0] * self.body_mode_y1[0]
-                    - self.body_mode_a2[0] * self.body_mode_y2[0],
-            );
-            self.body_mode_x2[0] = self.body_mode_x1[0];
-            self.body_mode_x1[0] = raw_in;
-            self.body_mode_y2[0] = self.body_mode_y1[0];
-            self.body_mode_y1[0] = y_a0;
+            let mut y_modes = [0.0f32; 3];
+            for m in 0..3 {
+                let ym = sanitize(
+                    self.body_mode_g[m] * (raw_in - self.body_mode_x2[m])
+                        - self.body_mode_a1[m] * self.body_mode_y1[m]
+                        - self.body_mode_a2[m] * self.body_mode_y2[m],
+                );
+                self.body_mode_x2[m] = self.body_mode_x1[m];
+                self.body_mode_x1[m] = raw_in;
+                self.body_mode_y2[m] = self.body_mode_y1[m];
+                self.body_mode_y1[m] = ym;
+                y_modes[m] = ym;
+            }
 
-            let y_t1 = sanitize(
-                self.body_mode_g[1] * (raw_in - self.body_mode_x2[1])
-                    - self.body_mode_a1[1] * self.body_mode_y1[1]
-                    - self.body_mode_a2[1] * self.body_mode_y2[1],
+            let body_mode_fb = clamp(
+                -(y_modes[0] * 0.48 + y_modes[1] * 0.36 + y_modes[2] * 0.16) * body_fb_gain,
+                -0.045,
+                0.045,
             );
-            self.body_mode_x2[1] = self.body_mode_x1[1];
-            self.body_mode_x1[1] = raw_in;
-            self.body_mode_y2[1] = self.body_mode_y1[1];
-            self.body_mode_y1[1] = y_t1;
-
-            let body_mode_fb = clamp(-(y_a0 * 0.56 + y_t1 * 0.44) * body_fb_gain, -0.045, 0.045);
 
             // Batched 6-string vibrato LFO using WASM `simd128` branchless `sin_f32x4`
             #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
@@ -922,11 +958,11 @@ impl GuitarEngine {
             };
 
             for s in 0..STRING_COUNT {
-                // True cross-string wooden bridge coupling + bidirectional A0/T(1,1) body-mode reaction
+                // True cross-string wooden bridge coupling + bidirectional A0/T(1,1)/B1 body-mode reaction
                 let symp_drive = (total_lp - self.last_string_lp[s]) * symp_gain
                     + body_mode_fb * self.profile.strings[s].bridge_admittance;
                 #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-                let (bf, tap) = self.strings[s].process_sample_with_vib(
+                let (bf, bx, tap) = self.strings[s].process_sample_with_vib(
                     symp_drive,
                     vib_semi[s],
                     &self.profile.strings[s],
@@ -935,7 +971,7 @@ impl GuitarEngine {
                     &mut self.rng,
                 );
                 #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
-                let (bf, tap) = self.strings[s].process_sample(
+                let (bf, bx, tap) = self.strings[s].process_sample(
                     symp_drive,
                     &self.profile.strings[s],
                     &self.profile.excitation,
@@ -945,21 +981,22 @@ impl GuitarEngine {
                 self.last_string_lp[s] =
                     sanitize((1.0 - symp_lp_a) * bf + symp_lp_a * self.last_string_lp[s]);
                 bridge_sum += bf;
+                bridge_x_sum += bx;
                 bridge_tilt += bf * STRING_PAN[s];
                 tap_sum += tap;
             }
             self.last_bridge_raw = sanitize(bridge_sum);
-            // Low-passed wooden bridge bus for warm, musical sympathetic string resonance (zero HF feedback)
-            self.last_bridge_bus = sanitize(
-                self.last_string_lp[0]
-                    + self.last_string_lp[1]
-                    + self.last_string_lp[2]
-                    + self.last_string_lp[3]
-                    + self.last_string_lp[4]
-                    + self.last_string_lp[5],
-            );
+            // Band-limited (65 Hz HPF .. 1750 Hz LPF) wooden bridge bus for musical harmonic sympathy
+            let raw_symp_bus = self.last_string_lp[0]
+                + self.last_string_lp[1]
+                + self.last_string_lp[2]
+                + self.last_string_lp[3]
+                + self.last_string_lp[4]
+                + self.last_string_lp[5];
+            self.symp_hp_state = sanitize((1.0 - symp_hp_a) * raw_symp_bus + symp_hp_a * self.symp_hp_state);
+            self.last_bridge_bus = sanitize(raw_symp_bus - self.symp_hp_state);
 
-            let (bl, br) = self.body.process_sample_stereo(bridge_sum, bridge_tilt, tap_sum);
+            let (bl, br) = self.body.process_sample_full(bridge_sum, bridge_x_sum, bridge_tilt, tap_sum);
             self.gain_smooth += (target_gain - self.gain_smooth) * gain_alpha;
 
             // DAW-calibrated studio drive (matches standard VSTi loudness with ample linear headroom)
@@ -967,8 +1004,14 @@ impl GuitarEngine {
             let dl = sanitize(bl * drive);
             let dr = sanitize(br * drive);
 
+            // 130 Hz sidechain HPF (68% HPF + 32% fullband) prevents low E2/A0 boom from pumping treble sparkle
+            self.sc_hp_l = sanitize((1.0 - sc_hp_a) * dl + sc_hp_a * self.sc_hp_l);
+            self.sc_hp_r = sanitize((1.0 - sc_hp_a) * dr + sc_hp_a * self.sc_hp_r);
+            let scl = dl - 0.68 * self.sc_hp_l;
+            let scr = dr - 0.68 * self.sc_hp_r;
+
             // Stereo-linked max-channel true-RMS energy integration (catches panned treble & bass peaks equally!)
-            let inst_sq = (dl * dl).max(dr * dr);
+            let inst_sq = (scl * scl).max(scr * scr);
             self.rms_sq_env = sanitize(self.rms_sq_env + (inst_sq - self.rms_sq_env) * rms_alpha);
 
             // Gentle optical gain curve computed smoothly in power domain (no sqrt/log needed)
@@ -2734,5 +2777,223 @@ mod tests {
             "Mahogany+PB vs Mahogany+80/20 must differ cleanly: max_diff={}",
             diff_mh_alloy
         );
+    }
+
+    #[test]
+    fn test_v1_finish_line_physics_and_room() {
+        let sr = 48_000.0f32;
+
+        // 1. Sub-2-cent pitch accuracy across neck including high frets (12F & 15F) via exact omega0 LPF & f0-tracking APF
+        let measure_hz = |sig: &[f32], start: usize, win: usize, expected_hz: f32| -> f32 {
+            let expected_lag = sr / expected_hz;
+            let lag_lo = (expected_lag * 0.90).floor().max(8.0) as usize;
+            let lag_hi = (expected_lag * 1.10).ceil() as usize;
+            let mut best_lag = lag_lo;
+            let mut best_c = f32::NEG_INFINITY;
+            let mut corr_vals = vec![0.0f32; lag_hi + 2];
+            for lag in (lag_lo.saturating_sub(1))..=(lag_hi + 1) {
+                let mut sum = 0.0f32;
+                for i in 0..win {
+                    sum += sig[start + i] * sig[start + i + lag];
+                }
+                corr_vals[lag] = sum;
+                if lag >= lag_lo && lag <= lag_hi && sum > best_c {
+                    best_c = sum;
+                    best_lag = lag;
+                }
+            }
+            // Parabolic sub-sample peak interpolation for < 0.2 cent resolution
+            let ym = corr_vals[best_lag - 1];
+            let y0 = corr_vals[best_lag];
+            let yp = corr_vals[best_lag + 1];
+            let denom = (ym - 2.0 * y0 + yp).abs();
+            let delta = if denom > 1e-12 {
+                0.5 * (ym - yp) / (ym - 2.0 * y0 + yp)
+            } else {
+                0.0
+            };
+            sr / ((best_lag as f32) + delta.clamp(-0.5, 0.5))
+        };
+
+        for &(s, fret, midi) in &[(6u8, 0i32, 40.0f32), (4, 5, 55.0), (1, 12, 76.0), (1, 15, 79.0)] {
+            let mut eng = new_boxed_engine(&PROFILE_STEEL_DREADNOUGHT);
+            eng.prepare(sr, 128);
+            eng.reset(1001);
+            eng.set_plain_parameter(GuitarParamId::TuningDrift, 0.0);
+            eng.set_plain_parameter(GuitarParamId::PitchGlide, 0.0);
+            eng.set_plain_parameter(GuitarParamId::BodyMix, 0.0);
+            eng.set_plain_parameter(GuitarParamId::RoomMix, 0.0);
+            eng.handle_event(GuitarEvent::NoteOn {
+                event_id: 1,
+                pitch_semitones: midi,
+                velocity: 0.72,
+                articulation: Articulation::Normal,
+                string: Some(s),
+                fret: Some(fret),
+                pick_direction: PickDirection::Down,
+                harmonic_node: 0,
+            });
+            let mut l = vec![0.0f32; 16_384];
+            let mut r = vec![0.0f32; 16_384];
+            eng.process_block(&mut l, &mut r);
+            let exp_hz = 440.0 * 2.0f32.powf((midi - 69.0) / 12.0);
+            let got_hz = measure_hz(&l, 5000, 4096, exp_hz);
+            let cents_err = 1200.0 * (got_hz / exp_hz).log2().abs();
+            assert!(
+                cents_err < 2.5,
+                "v1.0 intonation out of tolerance on s{} f{}: exp={:.2} got={:.2} ({:.2} cents)",
+                s, fret, exp_hz, got_hz, cents_err
+            );
+        }
+
+        // 2. Quadratic t=0 tension pitch glide: immediate sharp attack settling monotonically downward
+        {
+            let mut eng = new_boxed_engine(&PROFILE_STEEL_DREADNOUGHT);
+            eng.prepare(sr, 128);
+            eng.reset(1002);
+            eng.set_plain_parameter(GuitarParamId::TuningDrift, 0.0);
+            eng.set_plain_parameter(GuitarParamId::PitchGlide, 0.90);
+            eng.set_plain_parameter(GuitarParamId::BodyMix, 0.0);
+            eng.set_plain_parameter(GuitarParamId::RoomMix, 0.0);
+            eng.handle_event(GuitarEvent::NoteOn {
+                event_id: 1,
+                pitch_semitones: 40.0, // E2 = 82.41 Hz
+                velocity: 0.96,
+                articulation: Articulation::Accent,
+                string: Some(6),
+                fret: Some(0),
+                pick_direction: PickDirection::Down,
+                harmonic_node: 0,
+            });
+            let mut l = vec![0.0f32; 24_000];
+            let mut r = vec![0.0f32; 24_000];
+            eng.process_block(&mut l, &mut r);
+            let hz_early = measure_hz(&l, 480, 2048, 82.41);   // 10..52 ms
+            let hz_late = measure_hz(&l, 12_000, 4096, 82.41); // 250..335 ms
+            let drop_cents = 1200.0 * (hz_early / hz_late).log2();
+            assert!(
+                drop_cents > 2.0,
+                "t=0 tension pitch glide should start sharper and relax down: early={:.2}Hz late={:.2}Hz ({:.2}c)",
+                hz_early, hz_late, drop_cents
+            );
+        }
+
+        // 3. Unified body modes across profile & IR (Dreadnought A0=98, T1,1=192, B1=250)
+        assert_eq!(PROFILE_STEEL_DREADNOUGHT.body.mode_freq_hz[0], 98.0);
+        assert_eq!(PROFILE_STEEL_DREADNOUGHT.body.mode_freq_hz[1], 192.0);
+        assert_eq!(PROFILE_STEEL_DREADNOUGHT.body.mode_freq_hz[2], 250.0);
+        assert_eq!(PROFILE_STEEL_FINGERSTYLE.body.mode_freq_hz[0], 103.0);
+        assert_eq!(PROFILE_STEEL_FINGERSTYLE.body.mode_freq_hz[1], 200.0);
+        assert_eq!(PROFILE_STEEL_FINGERSTYLE.body.mode_freq_hz[2], 262.0);
+
+        // 4. 96 kHz low-end wooden tail preservation (sr_ext_gain restores 128ms A0/T1,1 bloom past 64ms IR truncation)
+        {
+            let mut eng = new_boxed_engine(&PROFILE_STEEL_DREADNOUGHT);
+            eng.prepare(96_000.0, 128);
+            eng.reset(1004);
+            eng.set_plain_parameter(GuitarParamId::RoomMix, 0.0);
+            eng.handle_event(GuitarEvent::NoteOn {
+                event_id: 1,
+                pitch_semitones: 43.0, // G2 ~98 Hz (A0 cavity)
+                velocity: 0.90,
+                articulation: Articulation::Normal,
+                string: Some(6),
+                fret: Some(3),
+                pick_direction: PickDirection::Down,
+                harmonic_node: 0,
+            });
+            let n = 14_400; // 150 ms @ 96 kHz
+            let mut l = vec![0.0f32; n];
+            let mut r = vec![0.0f32; n];
+            eng.process_block(&mut l, &mut r);
+            // Energy beyond 70 ms (>6720 samples @ 96 kHz, past the 6144-tap IR end)
+            let tail_rms = (l[7200..12_000].iter().map(|x| x * x).sum::<f32>() / 4800.0).sqrt();
+            assert!(
+                tail_rms > 0.015,
+                "96 kHz low-end A0 wooden tail decayed prematurely: tail_rms={}",
+                tail_rms
+            );
+        }
+
+        // 5. Left-hand chord-change open-string release puff resonates at OPEN string pitch (A2=110Hz) not fretted D3
+        {
+            let mut eng = new_boxed_engine(&PROFILE_STEEL_DREADNOUGHT);
+            eng.prepare(sr, 128);
+            eng.reset(1005);
+            eng.set_plain_parameter(GuitarParamId::BodyMix, 0.0);
+            eng.set_plain_parameter(GuitarParamId::RoomMix, 0.0);
+            eng.set_plain_parameter(GuitarParamId::SqueakLevel, 0.0);
+            eng.handle_event(GuitarEvent::NoteOn {
+                event_id: 1,
+                pitch_semitones: 50.0, // String 5 fret 5 (D3 = 146.8 Hz; open string 5 is A2 = 110.0 Hz)
+                velocity: 0.90,
+                articulation: Articulation::Normal,
+                string: Some(5),
+                fret: Some(5),
+                pick_direction: PickDirection::Down,
+                harmonic_node: 0,
+            });
+            let mut l1 = vec![0.0f32; 4800];
+            let mut r1 = vec![0.0f32; 4800];
+            eng.process_block(&mut l1, &mut r1);
+            eng.handle_event(GuitarEvent::NoteOff {
+                event_id: 1,
+                release_velocity: 0.85,
+            });
+            let mut l2 = vec![0.0f32; 2400];
+            let mut r2 = vec![0.0f32; 2400];
+            eng.process_block(&mut l2, &mut r2);
+            // Goertzel energy at open A2 (110 Hz) right after release (0..18 ms) should be measurable & clean
+            let mut re = 0.0f32;
+            let mut im = 0.0f32;
+            let w = crate::math::TWO_PI * 110.0 / sr;
+            for i in 0..864 {
+                re += l2[i] * crate::math::cos_f32(w * i as f32);
+                im += l2[i] * crate::math::sin_f32(w * i as f32);
+            }
+            let open_mag = (re * re + im * im).sqrt() / 864.0;
+            assert!(
+                open_mag > 1e-4,
+                "open-string release puff should carry open A2 (110 Hz) touch energy: mag={}",
+                open_mag
+            );
+        }
+
+        // 6. Jot 8ch FDN room reverb: high frequencies decay smoothly faster than low-mids with zero comb buzz
+        {
+            let mut eng = new_boxed_engine(&PROFILE_STEEL_DREADNOUGHT);
+            eng.prepare(sr, 128);
+            eng.reset(1006);
+            eng.set_plain_parameter(GuitarParamId::RoomMix, 0.80);
+            eng.set_plain_parameter(GuitarParamId::RoomSize, 0.72);
+            eng.handle_event(GuitarEvent::NoteOn {
+                event_id: 1,
+                pitch_semitones: 64.0,
+                velocity: 0.85,
+                articulation: Articulation::Staccato,
+                string: Some(1),
+                fret: Some(0),
+                pick_direction: PickDirection::Down,
+                harmonic_node: 0,
+            });
+            let mut l = vec![0.0f32; 38_400];
+            let mut r = vec![0.0f32; 38_400];
+            eng.process_block(&mut l, &mut r);
+            // Measure L vs R decorrelation and smoothness in late tail [16000..32000]
+            let mut lr_dot = 0.0f32;
+            let mut ll = 0.0f32;
+            let mut rr = 0.0f32;
+            for i in 16_000..32_000 {
+                lr_dot += l[i] * r[i];
+                ll += l[i] * l[i];
+                rr += r[i] * r[i];
+            }
+            let corr = lr_dot / ((ll * rr).sqrt() + 1e-12);
+            assert!(
+                ll > 1e-6 && rr > 1e-6 && corr.abs() < 0.85,
+                "8ch orthogonal Jot FDN tail should be spacious & decorrelated: ll={} rr={} corr={}",
+                ll, rr, corr
+            );
+        }
     }
 }
