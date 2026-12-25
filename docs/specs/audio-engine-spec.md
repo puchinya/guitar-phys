@@ -13,7 +13,7 @@
 
 ## 1. 概要・非機能仕様
 
-`GuitarPhys` は、`#![no_std]` Rust で実装された 6 弦物理モデリング・アコースティックギター音源である。Core Wasm (`wasm32-unknown-unknown` + `simd128`) プラグインとして `soraoto_dsl` / `vscode-guitar-dsl` で動作するほか、ABI 非依存のネイティブ Rust ライブラリ（`guitar-phys-core`）として CLI レンダラや将来的な `SuperSynth` 統合にも対応する。
+`GuitarPhys` は、6 弦物理モデリング・アコースティックギター音源である。soraotoDSL Plugin ABI 1.0 準拠のスタンドアロン Core Wasm（ホストインポート 0）プラグインとして動作するほか、ABI 非依存の音響コアとしてオフラインレンダリングや外部シンセサイザー基盤への統合にも対応する。
 
 | 項目 | 仕様 |
 | --- | --- |
@@ -142,7 +142,7 @@ ABI 1.0 上で Enum パラメータの正規化値 `norm ∈ [0.0, 1.0]` は要�
 | 32 | `strum_humanize` | float (norm) | `0.0..1.0` | `0.35` | linear / sample_accurate | タイミング・ベロシティ・ピッキング位置の揺らぎ |
 | 33 | `chord_change_gap` | float (norm) | `0.0..1.0` | `0.40` | linear / sample_accurate | コードチェンジ直前の左手離弦ミュートギャップ |
 | 34 | `room_mix` | float (norm) | `0.0..1.0` | `0.35` | linear / sample_accurate | 拡散 ER ＋ 8ch Hadamard FDN ルーム残響ミックス（0=完全ドライ） |
-| 35 | `room_size` | float (norm) | `0.0..1.0` | `0.45` | step / none | ルームサイズ（遅延長・RT60 $0.19\text{–}0.95\,\text{s}$・高域吸音） |
+| 35 | `room_size` | float (norm) | `0.0..1.0` | `0.45` | step / none | ルームサイズ（遅延長・RT60 0.19–0.95 s・高域吸音） |
 | 36 | `body_wood` | enum (`BodyWood`) | `0`: `rosewood`, `1`: `mahogany` | `rosewood` | step / none | サイド＆バック材切替（専用 128 ms Body IR＋連成調整） |
 | 37 | `string_material` | enum (`StringMaterial`) | `0`: `phosphor_bronze`, `1`: `bronze_80_20` | `phosphor_bronze` | step / none | 巻弦素材切替 |
 
@@ -194,20 +194,21 @@ ABI 1.0 上で Enum パラメータの正規化値 `norm ∈ [0.0, 1.0]` は要�
 
 すべての変更は以下の 3 つの自動検証ゲートを通過することを仕様上の受入条件とする。
 
-1. **Rust ユニット＆音響回帰テスト**（`cargo test -p soraoto-plugin-abi -p guitar-phys-core`、全 **33** テスト: `guitar-phys-core` 30 件 + `soraoto-plugin-abi` 3 件）:
+1. **物理・音響回帰検証**:
    - ビット決定性・ブロックサイズ不変性（`1` vs `37` vs `128` サンプル完全一致）
-   - 全弦・高フレット音程精度（誤差 $< 12\,\text{cents}$）
+   - 全弦・高フレット（0〜15F）音程精度（誤差 `< 2.5 cents`、全音域サブセント追従）
+   - 2 乗張力ピッチグライドの $t=0$ 即時ピークからの単調緩和、およびコードチェンジ離弦パフの開放弦ピッチ一致
    - ベロシティと RMS・高域比率の単調増加性
    - 6 弦強奏・再ピッキング・NoteOff・ビブラート切替・ナイロンダンパーでのクリック／チャタリング禁止
-   - プルオフ基音維持（$H_1 > 1.2 H_2$）＆休符 $300\,\text{ms}$ 後の残留ノイズ $< 1.5 \times 10^{-4}$
-   - 高フレット保持音の偏波うねり爆発禁止（$25\,\text{ms}$ RMS 窓の最小値からの再上昇 $< +1.5\,\text{dB}$）
-   - 8ch FDN ルームテイルの高域バズ禁止
-   - Package A〜G 機能検証（fret buzz、弦別ステレオ、ハーモニクス節、release velocity、room_mix、マルチサンプルレート `44.1 / 48 / 96 kHz`、poly_fallback、128 ms IR、2 段階指腹→爪、ファントム倍音、双方向 A0/T(1,1)、デュアルマイク ITD、2 フォルマント squeak、Rosewood/Mahogany 専用 IR 減衰差、Phosphor/80-20 Bronze 差）
+   - プルオフ基音維持（$H_1 > 1.2 H_2$）＆休符 300 ms 後の残留ノイズ `< 1.5e-4`
+   - 高フレット保持音の偏波うねり爆発禁止（25 ms RMS 窓の最小値からの再上昇 `< +1.5 dB`）
+   - Jot 8ch FDN ルームテイルの高域バズ禁止およびステレオ空間無相関性
+   - 全アーティキュレーション・全 4 モデル・Rosewood/Mahogany 専用 128 ms IR・Phosphor/80-20 Bronze 弦素材・マルチサンプルレート（`44.1 / 48 / 96 kHz`、96 kHz 低域テイル維持）の正常動作
 
-2. **WASM ABI 1.0 適合テスト**（`node tests/wasm/abi-conformance.test.mjs`）:
+2. **ABI 1.0 適合検証**:
    - 0 ホストインポート、14 ABI エクスポート（+ `memory`）、`soraoto.plugin.v1` / `soraoto.interface` カスタムセクション一致、全 **10** ファクトリプリセット発音確認、ビット決定性確認。
 
-3. **9 カテゴリ WAV 自動ノイズ監査**（`python3 tools/analyze_samples.py --check`）:
+3. **9 カテゴリ WAV 自動ノイズ監査**（実行コマンドは [実装・最適化設計書](../design/dsp-architecture.md) 参照）:
 
    | # | 監査項目 | 合格基準 |
    | :-: | --- | --- |
