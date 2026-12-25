@@ -12,7 +12,8 @@ Physical-modeling 6-string acoustic guitar synthesizer (`v0.1.4`) built in `#![n
 ## Documentation
 
 - **[Documentation Index](docs/README.md)**: Guide to all documents and canonical metadata sources.
-- **[Audio Engine Specification](docs/specs/audio-engine-spec.md)**: Formal ABI & physical-modeling specification — system/string/body architecture diagrams, complete mathematical equations, all 37 parameters, 10 factory presets, 15 articulations, and automated QA gates.
+- **[Audio Engine Specification](docs/specs/audio-engine-spec.md)**: Formal ABI & functional specification — 4 models, 10 factory presets, tunings, enum identifier definitions, all 37 parameters, 15 articulations, and automated QA gates.
+- **[Physical Model & Math Specification](docs/specs/physical-model-spec.md)**: Physical-modeling architecture diagrams (system / single string / body & room) and complete mathematical equations for waveguides, coupling, Body IR synthesis, dual-mic capture, 8ch FDN, dynamics, and human strumming.
 - **[DSP Implementation & Optimization Design](docs/design/dsp-architecture.md)**: Crate responsibilities, `#![no_std]` zero-heap memory layout, WASM ABI 1.0 lifecycle & 1 MiB LIFO arena, `simd128` vectorization, caching, and metadata/Body IR generation pipelines.
 
 ## Workspace Layout
@@ -22,7 +23,7 @@ Physical-modeling 6-string acoustic guitar synthesizer (`v0.1.4`) built in `#![n
 - `crates/guitar-phys-wasm`: Zero-import Core Wasm `cdylib` exporting the 14 `soraoto_plugin_*` ABI entry points.
 - `crates/guitar-phys-cli`: Native 48 kHz 16-bit (TPDF-dithered) stereo WAV renderer (including `.guitardsl` acoustic guitar duo song renderer) for auditioning and acoustic verification.
 - `metadata/`: Canonical `descriptor.json`, `interface.soraoto`, and `presets.json`.
-- `docs/`: Formal specification (`docs/specs/audio-engine-spec.md`), implementation design (`docs/design/dsp-architecture.md`), and index (`docs/README.md`).
+- `docs/`: Audio engine spec (`docs/specs/audio-engine-spec.md`), physical-model & math spec (`docs/specs/physical-model-spec.md`), implementation design (`docs/design/dsp-architecture.md`), and index (`docs/README.md`).
 - `tools/`: Metadata/CBOR/Rust profile generator (`generate_metadata.py`), causal minimum-phase 6144-tap Body IR generator (`generate_body_irs.py`), WASM custom-section embedder (`append_custom_sections.py`), and 9-category WAV noise audit (`analyze_samples.py --check`).
 - `tests/wasm/`: Node.js WASM ABI 1.0 conformance, 10-preset render, and determinism tests.
 
