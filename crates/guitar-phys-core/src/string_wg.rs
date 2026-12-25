@@ -9,7 +9,7 @@ use core::arch::wasm32::{
     f32x4, f32x4_add, f32x4_div, f32x4_extract_lane, f32x4_floor, f32x4_mul, f32x4_splat,
     f32x4_sub, i32x4_extract_lane, i32x4_trunc_sat_f32x4, v128, v128_load,
 };
-use crate::profile::{ExcitationProfile, StringProfile};
+use crate::profile::{ExcitationProfile, StringMaterial, StringProfile};
 
 #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
 const LOG2_E: f32 = 1.4426950408889634;
@@ -102,6 +102,7 @@ pub struct PluckParams {
     pub finger_mix: f32,
     pub harmonic_node: i32,
     pub tuning_drift_cents: f32,
+    pub string_material: StringMaterial,
 }
 
 #[derive(Copy, Clone, Debug)]
@@ -119,6 +120,7 @@ pub struct GlobalStringParams {
     pub cc_let_ring: f32,
     /// Primary coupled body resonance frequencies `[A0, T(1,1), B1]` in Hz (scaled by body_size).
     pub body_modes_hz: [f32; 3],
+    pub string_material: StringMaterial,
 }
 
 /// One physical guitar string with dual-polarization (vertical y + horizontal x)
@@ -268,6 +270,7 @@ pub struct PhysicalString {
     buzz_a2: f32,
     squeak_cached_freq: f32,
     squeak_cached_q: f32,
+    squeak_cached_bronze: bool,
     squeak_r: f32,
     squeak_w1: f32,
     squeak_c1: f32,
@@ -461,6 +464,7 @@ impl PhysicalString {
             buzz_a2: 0.9025,
             squeak_cached_freq: -1.0,
             squeak_cached_q: -1.0,
+            squeak_cached_bronze: false,
             squeak_r: 0.94,
             squeak_w1: 0.30,
             squeak_c1: 0.955,
@@ -554,6 +558,7 @@ impl PhysicalString {
         self.buzz_a2 = r_bz * r_bz;
         self.squeak_cached_freq = -1.0;
         self.squeak_cached_q = -1.0;
+        self.squeak_cached_bronze = false;
         self.lift_lp_a = one_pole_coeff(880.0, sr);
         self.cached_fret_stiff = compute_fret_stiff(self.current_fret);
         self.cache_pitch_valid = false;
@@ -1053,13 +1058,20 @@ impl PhysicalString {
             + (exc_prof.pick_pulse_ms_hard - exc_prof.pick_pulse_ms_soft) * eff_hardness)
             * gauge_pulse_scale;
         let finger_ms = exc_prof.finger_pulse_ms * (0.56 + 0.44 * str_prof.wound_factor) * pulse_jitter;
-        // Down vs Upstroke physical asymmetry: upstrokes invert initial string deflection polarity
-        // and present a slightly narrower, crisper pick-edge contact width on treble sweeps.
+        // Down vs Upstroke physical asymmetry & string alloy transient response:
+        // - Upstrokes invert initial string deflection polarity with a slightly narrower contact edge.
+        // - 80/20 Bronze wrap wire delivers a snappier, brighter metallic attack on wound strings vs Phosphor Bronze.
         let is_upstroke = p.pick_direction == PickDirection::Up;
+        let is_bronze80 = p.string_material == StringMaterial::Bronze8020;
+        let wound = str_prof.wound_factor;
         self.exc_polarity = if is_upstroke { -1.0 } else { 1.0 };
         let up_width_scale = if is_upstroke && finger_amt < 0.4 { 0.89 } else { 1.0 };
         let up_bright_scale = if is_upstroke && finger_amt < 0.4 { 1.06 } else { 1.0 };
-        let pulse_ms = (pick_ms * (1.0 - finger_amt) + finger_ms * finger_amt) * up_width_scale;
+        let alloy_pulse_scale = if is_bronze80 { 1.0 - 0.08 * wound } else { 1.0 };
+        let alloy_lpf_scale = if is_bronze80 { 1.0 + 0.18 * wound + 0.04 } else { 1.0 };
+        let pulse_ms = (pick_ms * (1.0 - finger_amt) + finger_ms * finger_amt)
+            * up_width_scale
+            * alloy_pulse_scale;
 
         let pick_lpf = if is_classical_nylon {
             (exc_prof.pick_lpf_hz_soft * 0.85)
@@ -1086,7 +1098,8 @@ impl PhysicalString {
             * plain_sparkle
             * pm_bite
             * lpf_micro
-            * up_bright_scale;
+            * up_bright_scale
+            * alloy_lpf_scale;
 
         // Polarization split with slight organic per-note attack-angle variation
         let mut y_ratio = match p.pick_direction {
@@ -1177,8 +1190,14 @@ impl PhysicalString {
             };
             let pick_noise_scale = finger_quiet * thumb_soft * p.pick_noise * exc_prof.pick_noise_gain;
             let harm_touch = if p.articulation == Articulation::Harmonic { 0.04 * vel } else { 0.0 };
-            self.exc_noise_gain =
-                pick_noise_scale * wound_boost * (0.28 + 0.72 * eff_hardness) * vel_bright * 1.45 + harm_touch;
+            let alloy_noise_scale = if is_bronze80 { 1.0 + 0.22 * wound } else { 1.0 };
+            self.exc_noise_gain = pick_noise_scale
+                * wound_boost
+                * alloy_noise_scale
+                * (0.28 + 0.72 * eff_hardness)
+                * vel_bright
+                * 1.45
+                + harm_touch;
             self.exc_noise_samples = ((self.sample_rate * (0.0014 + 0.0018 * eff_vel)) as u32).clamp(18, 200);
             self.exc_noise_total = self.exc_noise_samples.max(1);
 
@@ -1200,6 +1219,7 @@ impl PhysicalString {
             } else {
                 1.0
             };
+            let alloy_nail_scale = if is_bronze80 { 1.0 + 0.12 * wound + 0.03 } else { 1.0 };
             self.exc_nail_gain = contact_amt
                 * exc_prof.nail_transient_gain
                 * vel_bright
@@ -1207,6 +1227,7 @@ impl PhysicalString {
                 * fret_warmth
                 * nail_micro
                 * finger_stage_scale
+                * alloy_nail_scale
                 * (0.68 + 0.32 * (1.0 - str_prof.wound_factor));
             self.exc_nail_freq_scale = clamp(exc_prof.finger_lpf_hz / 2800.0, 0.58, 1.05);
             let nail_dur_sec = (0.00078 + 0.00028 * str_prof.wound_factor) / self.exc_nail_freq_scale;
@@ -1672,23 +1693,28 @@ impl PhysicalString {
         let bend_bright = clamp(abs_f32(self.bend_current) * 0.05, 0.0, 0.16);
         let expr_bright = (self.brightness_expr - 0.5) * 0.25 + bend_bright;
 
+        let is_bronze80 = gp.string_material == StringMaterial::Bronze8020;
+        let alloy_hf_y = if is_bronze80 { 1.0 - 0.16 * str_prof.wound_factor } else { 1.0 };
+        let alloy_hf_x = if is_bronze80 { 1.0 - 0.14 * str_prof.wound_factor } else { 1.0 };
         let mut hf_y = clamp(
-            str_prof.hf_loss_y * damp_ctrl * pitch_hf_scale * fret_hf_absorb - expr_bright * 0.10 + pm_eff * 0.28,
+            str_prof.hf_loss_y * alloy_hf_y * damp_ctrl * pitch_hf_scale * fret_hf_absorb - expr_bright * 0.10 + pm_eff * 0.28,
             0.020,
             0.74,
         );
         let mut hf_x = clamp(
-            str_prof.hf_loss_x * damp_ctrl * pitch_hf_scale * fret_hf_absorb - expr_bright * 0.08 + pm_eff * 0.32,
+            str_prof.hf_loss_x * alloy_hf_x * damp_ctrl * pitch_hf_scale * fret_hf_absorb - expr_bright * 0.08 + pm_eff * 0.32,
             0.015,
             0.74,
         );
 
-        // Effective T60 in seconds (pitch-normalized passive decay + mode-selective body coupling)
+        // Effective T60 in seconds (pitch-normalized passive decay + mode-selective body coupling + string alloy)
+        let alloy_t60_y = if is_bronze80 { 1.0 - 0.06 * str_prof.wound_factor } else { 1.0 };
+        let alloy_t60_x = if is_bronze80 { 1.0 - 0.05 * str_prof.wound_factor } else { 1.0 };
         #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
         let (mut t60_y, mut t60_x) = {
             let base_den = damp_ctrl * fret_loss_factor;
             let q = f32x4_div(
-                f32x4(str_prof.decay_y_sec, str_prof.decay_x_sec, 0.0, 0.0),
+                f32x4(str_prof.decay_y_sec * alloy_t60_y, str_prof.decay_x_sec * alloy_t60_x, 0.0, 0.0),
                 f32x4(base_den * (1.0 + body_couple), base_den * (1.0 + body_couple * 0.35), 1.0, 1.0),
             );
             (
@@ -1698,8 +1724,8 @@ impl PhysicalString {
         };
         #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
         let (mut t60_y, mut t60_x) = (
-            (str_prof.decay_y_sec / (damp_ctrl * fret_loss_factor * (1.0 + body_couple))).max(0.08),
-            (str_prof.decay_x_sec / (damp_ctrl * fret_loss_factor * (1.0 + body_couple * 0.35))).max(0.12),
+            (str_prof.decay_y_sec * alloy_t60_y / (damp_ctrl * fret_loss_factor * (1.0 + body_couple))).max(0.08),
+            (str_prof.decay_x_sec * alloy_t60_x / (damp_ctrl * fret_loss_factor * (1.0 + body_couple * 0.35))).max(0.12),
         );
 
         if pm_eff > 0.01 {
@@ -1836,14 +1862,16 @@ impl PhysicalString {
         let hf_x_mul = 0.23 + 0.06 * str_prof.wound_factor;
         let hf_stage_y = clamp(self.hf_smooth_y * hf_y_mul, 0.006, 0.44);
         let hf_stage_x = clamp(self.hf_smooth_x * hf_x_mul, 0.006, 0.44);
-        let fric_y = clamp((0.014 + 0.062 * hf_stage_y) * self.sr_fric_scale, 0.004, 0.15);
-        let fric_x = clamp((0.010 + 0.052 * hf_stage_x) * self.sr_fric_scale, 0.003, 0.15);
+        let alloy_fric = if is_bronze80 { 1.0 + 0.08 * str_prof.wound_factor } else { 1.0 };
+        let fric_y = clamp((0.014 + 0.062 * hf_stage_y) * self.sr_fric_scale * alloy_fric, 0.004, 0.15);
+        let fric_x = clamp((0.010 + 0.052 * hf_stage_x) * self.sr_fric_scale * alloy_fric, 0.003, 0.15);
 
         // Hybrid dispersion allpass (2x 1st-order APF + 1x 2nd-order biquad APF with low-freq pole):
         // Accurately stretches upper partials f_n = n*f0*sqrt(1 + B*n^2) while keeping exact sub-cent pitch at f0!
         let fret_stiff = self.cached_fret_stiff;
+        let alloy_stiff = if is_bronze80 { 1.0 + 0.10 * str_prof.wound_factor } else { 1.0 };
         let disp_c = -clamp(
-            str_prof.inharmonicity_b * 1050.0 * gp.inharmonicity * fret_stiff,
+            str_prof.inharmonicity_b * 1050.0 * gp.inharmonicity * fret_stiff * alloy_stiff,
             0.0,
             0.24,
         );
@@ -2236,10 +2264,22 @@ impl PhysicalString {
         let mut squeak_out = 0.0f32;
         if (self.squeak_env > 1e-4 || self.squeak_smooth > 1e-4) && gp.squeak_level > 0.001 {
             self.squeak_smooth = sanitize(self.squeak_smooth + (self.squeak_env - self.squeak_smooth) * self.hf_slew);
-            if self.squeak_cached_freq != exc_prof.squeak_freq_hz || self.squeak_cached_q != exc_prof.squeak_q {
+            if self.squeak_cached_freq != exc_prof.squeak_freq_hz
+                || self.squeak_cached_q != exc_prof.squeak_q
+                || self.squeak_cached_bronze != is_bronze80
+            {
                 let s_idx = self.string_index as f32;
-                let f1 = clamp(exc_prof.squeak_freq_hz * (0.70 + 0.025 * s_idx), 1400.0, self.sample_rate * 0.30);
-                let f2 = clamp(exc_prof.squeak_freq_hz * (1.14 + 0.030 * s_idx), 2200.0, self.sample_rate * 0.38);
+                let alloy_sq_mul = if is_bronze80 { 1.07 } else { 1.0 };
+                let f1 = clamp(
+                    exc_prof.squeak_freq_hz * alloy_sq_mul * (0.70 + 0.025 * s_idx),
+                    1400.0,
+                    self.sample_rate * 0.30,
+                );
+                let f2 = clamp(
+                    exc_prof.squeak_freq_hz * alloy_sq_mul * (1.14 + 0.030 * s_idx),
+                    2200.0,
+                    self.sample_rate * 0.38,
+                );
                 let q1 = clamp(exc_prof.squeak_q * 0.48, 2.8, 4.6);
                 let q2 = clamp(exc_prof.squeak_q * 0.54, 3.2, 5.2);
                 let r1 = clamp(exp_f32(-PI * f1 / (q1 * self.sample_rate)), 0.0, 0.990);
@@ -2258,6 +2298,7 @@ impl PhysicalString {
                 self.squeak_a2_2 = r2 * r2;
                 self.squeak_cached_freq = exc_prof.squeak_freq_hz;
                 self.squeak_cached_q = exc_prof.squeak_q;
+                self.squeak_cached_bronze = is_bronze80;
             }
             let sw = self.squeak_sweep;
             let dw1 = self.squeak_w1 * sw;
@@ -2390,8 +2431,10 @@ impl PhysicalString {
             (1.0 - self.phantom_lp_a) * phantom_hp + self.phantom_lp_a * self.phantom_lp_state,
         );
         let is_nylon_str = exc_prof.finger_lpf_hz < 2200.0;
+        let alloy_phantom = if is_bronze80 { 1.0 + 0.18 * str_prof.wound_factor } else { 1.0 };
         let phantom_gain = (if is_nylon_str { 0.018 } else { 0.042 })
             * (0.55 + 0.55 * str_prof.wound_factor)
+            * alloy_phantom
             * str_prof.bridge_admittance;
         let raw_bridge = (lin_bridge + self.phantom_lp_state * phantom_gain) * mute_out_scale;
         self.prev_bridge_out2 = self.prev_bridge_out;

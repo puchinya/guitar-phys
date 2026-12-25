@@ -186,6 +186,8 @@ def generate_profiles_rs(presets_doc: dict) -> str:
     ]
     const_names = []
     for pr in presets_doc["presets"]:
+        if "physics" not in pr:
+            continue
         const_name = f"PROFILE_{pr['key'].upper()}"
         const_names.append(const_name)
         phys = pr["physics"]
@@ -344,7 +346,11 @@ def main() -> None:
     write_if_changed(WASM_OUT, generate_wasm_descriptor_rs(desc, encoded, factory_rows, program_infos).encode("utf-8"))
     import generate_body_irs
     generate_body_irs.main()
-    print(f"Generated descriptor ({len(encoded)} bytes CBOR), {len(presets_doc['presets'])} profiles.")
+    n_profiles = sum(1 for pr in presets_doc["presets"] if "physics" in pr)
+    print(
+        f"Generated descriptor ({len(encoded)} bytes CBOR), "
+        f"{n_profiles} base profiles, {len(presets_doc['presets'])} factory presets."
+    )
 
 
 if __name__ == "__main__":

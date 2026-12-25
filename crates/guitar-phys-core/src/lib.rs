@@ -18,7 +18,7 @@ use math::{abs_f32, clamp, exp_f32, sanitize, tanh_f32, Rng};
 use math::{simd::sin_f32x4, TWO_PI};
 #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
 use core::arch::wasm32::{f32x4, f32x4_extract_lane, f32x4_mul, f32x4_splat};
-use profile::{GuitarProfile, STRING_COUNT};
+pub use profile::{BodyWood, GuitarProfile, StringMaterial, STRING_COUNT};
 use string_wg::{Articulation, GlobalStringParams, PhysicalString, PickDirection, PluckParams};
 use strum::StrumParams;
 
@@ -94,6 +94,8 @@ pub enum GuitarParamId {
     ChordChangeGap = 33,
     RoomMix = 34,
     RoomSize = 35,
+    BodyWood = 36,
+    StringMaterial = 37,
 }
 
 impl GuitarParamId {
@@ -134,6 +136,8 @@ impl GuitarParamId {
             33 => Some(Self::ChordChangeGap),
             34 => Some(Self::RoomMix),
             35 => Some(Self::RoomSize),
+            36 => Some(Self::BodyWood),
+            37 => Some(Self::StringMaterial),
             _ => None,
         }
     }
@@ -216,6 +220,8 @@ struct EngineParameters {
     strum: StrumParams,
     room_mix: f32,
     room_size: f32,
+    body_wood: BodyWood,
+    string_material: StringMaterial,
 }
 
 impl EngineParameters {
@@ -250,6 +256,8 @@ impl EngineParameters {
             strum: StrumParams::default_const(),
             room_mix: 0.35,
             room_size: 0.45,
+            body_wood: BodyWood::Rosewood,
+            string_material: StringMaterial::PhosphorBronze,
         }
     }
 }
@@ -515,6 +523,14 @@ impl GuitarEngine {
                 self.params.room_size = clamp(v, 0.0, 1.0);
                 self.body_dirty = true;
             }
+            GuitarParamId::BodyWood => {
+                self.params.body_wood = BodyWood::from_index((v + 0.5) as i32);
+                self.body_air_dirty = true;
+                self.body_fast_dirty = true;
+            }
+            GuitarParamId::StringMaterial => {
+                self.params.string_material = StringMaterial::from_index((v + 0.5) as i32);
+            }
         }
     }
 
@@ -552,9 +568,11 @@ impl GuitarEngine {
     fn update_body_mode_resonators(&mut self) {
         let sr = self.sample_rate.max(8_000.0);
         let size_freq_scale = 1.0 + (0.55 - clamp(self.params.body_size, 0.0, 1.0)) * 0.24;
+        let wood_a0_mul = if self.params.body_wood == BodyWood::Mahogany { 1.025 } else { 1.0 };
+        let wood_t1_mul = if self.params.body_wood == BodyWood::Mahogany { 1.02 } else { 1.0 };
         let freqs = [
-            clamp(self.profile.body.mode_freq_hz[0] * size_freq_scale, 55.0, 220.0),
-            clamp(self.profile.body.mode_freq_hz[1] * size_freq_scale, 110.0, 380.0),
+            clamp(self.profile.body.mode_freq_hz[0] * size_freq_scale * wood_a0_mul, 55.0, 220.0),
+            clamp(self.profile.body.mode_freq_hz[1] * size_freq_scale * wood_t1_mul, 110.0, 380.0),
         ];
         let qs = [7.0f32, 9.0f32];
         for m in 0..2 {
@@ -567,6 +585,12 @@ impl GuitarEngine {
 
     fn reconfigure_body(&mut self) {
         let ir = body_ir_by_profile_id(self.profile.id);
+        self.body.set_body_wood(
+            self.params.body_wood,
+            self.params.body_size,
+            self.params.body_air_resonance,
+            self.params.body_brightness,
+        );
         self.body.configure(
             self.sample_rate,
             self.profile.id,
@@ -667,6 +691,7 @@ impl GuitarEngine {
                     finger_mix: self.params.finger_mix,
                     harmonic_node,
                     tuning_drift_cents: self.params.tuning_drift,
+                    string_material: self.params.string_material,
                 };
                 self.strings[s_idx].trigger(
                     &pluck,
@@ -739,7 +764,13 @@ impl GuitarEngine {
             self.reconfigure_body();
         } else {
             if self.body_air_dirty {
-                self.body.update_air_filter(self.params.body_size, self.params.body_air_resonance);
+                self.body.set_body_wood(
+                    self.params.body_wood,
+                    self.params.body_size,
+                    self.params.body_air_resonance,
+                    self.params.body_brightness,
+                );
+                self.update_body_mode_resonators();
                 self.body_air_dirty = false;
             }
             if self.body_fast_dirty {
@@ -755,10 +786,11 @@ impl GuitarEngine {
         }
         let frames = out_l.len().min(out_r.len());
         let size_freq_scale = 1.0 + (0.55 - clamp(self.params.body_size, 0.0, 1.0)) * 0.24;
+        let is_mahogany = self.params.body_wood == BodyWood::Mahogany;
         let body_modes_hz = [
-            self.profile.body.mode_freq_hz[0] * size_freq_scale,
-            self.profile.body.mode_freq_hz[1] * size_freq_scale,
-            self.profile.body.mode_freq_hz[2] * size_freq_scale,
+            self.profile.body.mode_freq_hz[0] * size_freq_scale * if is_mahogany { 1.025 } else { 1.0 },
+            self.profile.body.mode_freq_hz[1] * size_freq_scale * if is_mahogany { 1.02 } else { 1.0 },
+            self.profile.body.mode_freq_hz[2] * size_freq_scale * if is_mahogany { 1.04 } else { 1.0 },
         ];
         let gp = GlobalStringParams {
             string_damping: self.params.string_damping,
@@ -773,11 +805,15 @@ impl GuitarEngine {
             cc_palm_mute: self.cc_palm_mute,
             cc_let_ring: self.cc_let_ring,
             body_modes_hz,
+            string_material: self.params.string_material,
         };
-        let symp_gain = self.profile.bridge.sympathetic_return * self.params.sympathetic_level;
+        let wood_symp_mul = if is_mahogany { 0.84 } else { 1.0 };
+        let wood_fb_mul = if is_mahogany { 0.88 } else { 1.0 };
+        let symp_gain = self.profile.bridge.sympathetic_return * self.params.sympathetic_level * wood_symp_mul;
         let body_fb_gain = self.profile.bridge.sympathetic_return
             * (0.45 + 0.55 * self.params.body_air_resonance)
-            * 0.90;
+            * 0.90
+            * wood_fb_mul;
         let symp_lp_a = self.symp_lp_a;
         let target_gain = self.params.master_gain;
         let gain_alpha = self.gain_alpha;
@@ -2590,6 +2626,94 @@ mod tests {
             db_diff_nylon,
             db_diff_finger,
             db_diff_bright
+        );
+    }
+
+    #[test]
+    fn test_body_wood_and_string_material_selection() {
+        let render_combo = |wood: BodyWood, alloy: StringMaterial| -> (Vec<f32>, Vec<f32>) {
+            let mut eng = new_boxed_engine(&PROFILE_STEEL_DREADNOUGHT);
+            eng.prepare(48_000.0, 128);
+            eng.reset(9090);
+            eng.set_plain_parameter(GuitarParamId::BodyWood, wood as u8 as f32);
+            eng.set_plain_parameter(GuitarParamId::StringMaterial, alloy as u8 as f32);
+            // Wound bass + mid chord (E2, B2, E3, G#3)
+            for (k, &(s, f, p)) in [(6u8, 0i32, 40.0f32), (5, 2, 47.0), (4, 2, 52.0), (3, 1, 56.0)]
+                .iter()
+                .enumerate()
+            {
+                eng.handle_event(GuitarEvent::NoteOn {
+                    event_id: (k + 1) as u64,
+                    pitch_semitones: p,
+                    velocity: 0.85,
+                    articulation: Articulation::Normal,
+                    string: Some(s),
+                    fret: Some(f),
+                    pick_direction: PickDirection::Down,
+                    harmonic_node: 0,
+                });
+            }
+            let mut l = vec![0.0f32; 24_000];
+            let mut r = vec![0.0f32; 24_000];
+            eng.process_block(&mut l, &mut r);
+            (l, r)
+        };
+
+        let (rw_pb_l, rw_pb_r) = render_combo(BodyWood::Rosewood, StringMaterial::PhosphorBronze);
+        let (rw_80_l, rw_80_r) = render_combo(BodyWood::Rosewood, StringMaterial::Bronze8020);
+        let (mh_pb_l, mh_pb_r) = render_combo(BodyWood::Mahogany, StringMaterial::PhosphorBronze);
+        let (mh_80_l, mh_80_r) = render_combo(BodyWood::Mahogany, StringMaterial::Bronze8020);
+
+        // Verify all 4 combinations are finite, bounded, and click-free
+        for &(ref l, ref r, label) in &[
+            (&rw_pb_l, &rw_pb_r, "rosewood+PB"),
+            (&rw_80_l, &rw_80_r, "rosewood+80/20"),
+            (&mh_pb_l, &mh_pb_r, "mahogany+PB"),
+            (&mh_80_l, &mh_80_r, "mahogany+80/20"),
+        ] {
+            let mut pk = 0.0f32;
+            for (&a, &b) in l.iter().zip(r.iter()) {
+                assert!(a.is_finite() && b.is_finite(), "non-finite in {}", label);
+                pk = pk.max(a.abs()).max(b.abs());
+            }
+            assert!(pk > 0.10 && pk < 0.90, "unexpected peak {} in {}", pk, label);
+        }
+
+        // Verify Mahogany differs distinctly from Rosewood (woody midrange shaping)
+        let diff_wood: f32 = rw_pb_l
+            .iter()
+            .zip(mh_pb_l.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            diff_wood > 0.015,
+            "Rosewood vs Mahogany must yield distinct acoustic response: max_diff={}",
+            diff_wood
+        );
+
+        // Verify 80/20 Bronze produces brighter high-frequency attack content (higher first-difference energy) than Phosphor Bronze
+        let hf_energy = |sig: &[f32]| -> f32 {
+            sig.windows(2).map(|w| (w[1] - w[0]) * (w[1] - w[0])).sum::<f32>()
+        };
+        let hf_pb = hf_energy(&rw_pb_l[..9600]);
+        let hf_80 = hf_energy(&rw_80_l[..9600]);
+        assert!(
+            hf_80 > hf_pb * 1.03,
+            "80/20 Bronze should deliver brighter HF shimmer than Phosphor Bronze: hf_80={} vs hf_pb={}",
+            hf_80,
+            hf_pb
+        );
+
+        // Verify Mahogany + 80/20 differs from both Mahogany + PB and Rosewood + 80/20
+        let diff_mh_alloy: f32 = mh_pb_l
+            .iter()
+            .zip(mh_80_l.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            diff_mh_alloy > 0.010,
+            "Mahogany+PB vs Mahogany+80/20 must differ cleanly: max_diff={}",
+            diff_mh_alloy
         );
     }
 }

@@ -12,7 +12,7 @@ use guitar_phys_core::math::Rng;
 use guitar_phys_core::profile::GuitarProfile;
 use guitar_phys_core::string_wg::{Articulation, PickDirection};
 use guitar_phys_core::strum::{chord_change_lift_sec, plan_strum, StrumParams, StrumStroke};
-use guitar_phys_core::{GuitarEngine, GuitarEvent, GuitarParamId};
+use guitar_phys_core::{BodyWood, GuitarEngine, GuitarEvent, GuitarParamId, StringMaterial};
 
 pub(crate) const SAMPLE_RATE: f32 = 48_000.0;
 const BLOCK_SIZE: usize = 128;
@@ -1058,6 +1058,154 @@ fn render_10_nylon_classical_etude(out_dir: &Path) {
     save_and_report(out_dir, "10_nylon_classical_etude.wav", &l, &r);
 }
 
+fn render_11_wood_and_string_comparison(out_dir: &Path, strum_params: StrumParams) {
+    // 4-way A/B showcase of identical acoustic phrase across:
+    // 1) Rosewood + Phosphor Bronze
+    // 2) Rosewood + 80/20 Bronze
+    // 3) Mahogany + Phosphor Bronze
+    // 4) Mahogany + 80/20 Bronze
+    let g_chord: [Option<i32>; 6] = [Some(3), Some(2), Some(0), Some(0), Some(0), Some(3)];
+    let c9_chord: [Option<i32>; 6] = [None, Some(3), Some(2), Some(0), Some(3), Some(3)];
+    let d_chord: [Option<i32>; 6] = [None, None, Some(0), Some(2), Some(3), Some(2)];
+
+    let combos: [(BodyWood, StringMaterial); 4] = [
+        (BodyWood::Rosewood, StringMaterial::PhosphorBronze),
+        (BodyWood::Rosewood, StringMaterial::Bronze8020),
+        (BodyWood::Mahogany, StringMaterial::PhosphorBronze),
+        (BodyWood::Mahogany, StringMaterial::Bronze8020),
+    ];
+
+    let mut full_l = Vec::new();
+    let mut full_r = Vec::new();
+    let gap_samples = (SAMPLE_RATE * 0.45) as usize;
+
+    for (idx, &(wood, alloy)) in combos.iter().enumerate() {
+        let mut tl = Timeline::new();
+        let mut rng = Rng::new(0xA110_700D_0001);
+        let bpm = 104.0f32;
+        let beat = 60.0 / bpm;
+
+        // Bar 1: G major strum + arpeggio pickup
+        tl.strum_human(
+            0.15,
+            &strum_params,
+            &StrumStroke {
+                voicing: g_chord,
+                bpm,
+                down: true,
+                velocity: 0.84,
+                articulation: Articulation::Normal,
+                is_arp: false,
+                duration_beats: 1.5,
+                is_fermata: false,
+                soft_thumb: false,
+            },
+            &mut rng,
+        );
+        tl.strum_human(
+            0.15 + beat * 1.5,
+            &strum_params,
+            &StrumStroke {
+                voicing: g_chord,
+                bpm,
+                down: false,
+                velocity: 0.66,
+                articulation: Articulation::Normal,
+                is_arp: false,
+                duration_beats: 0.5,
+                is_fermata: false,
+                soft_thumb: false,
+            },
+            &mut rng,
+        );
+        // Bar 2: Cadd9 -> D strum
+        tl.strum_human(
+            0.15 + beat * 2.0,
+            &strum_params,
+            &StrumStroke {
+                voicing: c9_chord,
+                bpm,
+                down: true,
+                velocity: 0.82,
+                articulation: Articulation::Normal,
+                is_arp: false,
+                duration_beats: 1.5,
+                is_fermata: false,
+                soft_thumb: false,
+            },
+            &mut rng,
+        );
+        tl.strum_human(
+            0.15 + beat * 3.5,
+            &strum_params,
+            &StrumStroke {
+                voicing: c9_chord,
+                bpm,
+                down: false,
+                velocity: 0.68,
+                articulation: Articulation::Normal,
+                is_arp: false,
+                duration_beats: 0.5,
+                is_fermata: false,
+                soft_thumb: false,
+            },
+            &mut rng,
+        );
+        tl.strum_human(
+            0.15 + beat * 4.0,
+            &strum_params,
+            &StrumStroke {
+                voicing: d_chord,
+                bpm,
+                down: true,
+                velocity: 0.86,
+                articulation: Articulation::Accent,
+                is_arp: false,
+                duration_beats: 1.25,
+                is_fermata: false,
+                soft_thumb: false,
+            },
+            &mut rng,
+        );
+        // Sustained open bass-to-treble arpeggio flourish on G
+        for (k, &(s, f)) in [(6u8, 3i32), (5, 2), (4, 0), (3, 0), (2, 0), (1, 3)]
+            .iter()
+            .enumerate()
+        {
+            tl.note(
+                0.15 + beat * 5.25 + (k as f32) * 0.11,
+                None,
+                s,
+                f,
+                0.76,
+                Articulation::LetRing,
+                PickDirection::Down,
+            );
+        }
+
+        let seg_sec = 0.15 + beat * 5.25 + 6.0 * 0.11 + 1.85;
+        let (l, r) = tl.render(
+            &PROFILE_STEEL_DREADNOUGHT,
+            |eng| {
+                eng.set_plain_parameter(GuitarParamId::BodyWood, wood as u8 as f32);
+                eng.set_plain_parameter(GuitarParamId::StringMaterial, alloy as u8 as f32);
+                eng.set_plain_parameter(GuitarParamId::BodyMix, 0.80);
+                eng.set_plain_parameter(GuitarParamId::BodyBrightness, 0.62);
+                eng.set_plain_parameter(GuitarParamId::RoomMix, 0.34);
+                eng.set_plain_parameter(GuitarParamId::RoomSize, 0.44);
+            },
+            seg_sec,
+        );
+        full_l.extend_from_slice(&l);
+        full_r.extend_from_slice(&r);
+        if idx + 1 < combos.len() {
+            full_l.resize(full_l.len() + gap_samples, 0.0);
+            full_r.resize(full_r.len() + gap_samples, 0.0);
+        }
+    }
+    save_and_report(out_dir, "11_wood_and_string_comparison.wav", &full_l, &full_r);
+}
+
 fn parse_strum_cli_args(args: &[String]) -> (Option<String>, StrumParams) {
     let mut song_only: Option<String> = None;
     let mut sp = StrumParams::default();
@@ -1139,6 +1287,11 @@ fn main() {
         return;
     }
 
+    if args.iter().any(|a| a == "--only-11") {
+        render_11_wood_and_string_comparison(out_dir, strum_params);
+        return;
+    }
+
     println!("Rendering GuitarPhys acoustic guitar samples (48 kHz / 16-bit stereo)...");
     render_01_open_strings_and_scale(out_dir);
     render_02_acoustic_8beat_strum(out_dir, strum_params);
@@ -1149,6 +1302,7 @@ fn main() {
     render_08_classic_8beat_syncopation(out_dir, strum_params);
     render_09_warm_solo_fingerstyle(out_dir);
     render_10_nylon_classical_etude(out_dir);
+    render_11_wood_and_string_comparison(out_dir, strum_params);
 
     let local_song = Path::new("samples/sample_gozen0jino_page.guitardsl");
     let external_song = Path::new("../vscode-guitar-dsl/samples/sample_gozen0jino_page.guitardsl");

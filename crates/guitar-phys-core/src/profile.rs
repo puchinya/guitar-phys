@@ -2,6 +2,44 @@ pub const STRING_COUNT: usize = 6;
 pub const BODY_MODE_COUNT: usize = 24;
 pub const BODY_SIMD_GROUPS: usize = BODY_MODE_COUNT / 4;
 
+/// Back & side tonewood material selection (ABI parameter ID 36: `body_wood`).
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum BodyWood {
+    /// Indian Rosewood: deep Helmholtz A0 low end, subtle mid-scoop, complex sparkling overtones.
+    Rosewood = 0,
+    /// Mahogany: dry, punchy woody midrange (~620 Hz), tighter low end, focused fundamental clarity.
+    Mahogany = 1,
+}
+
+impl BodyWood {
+    pub fn from_index(idx: i32) -> Self {
+        match idx {
+            1 => Self::Mahogany,
+            _ => Self::Rosewood,
+        }
+    }
+}
+
+/// Acoustic string wrap alloy selection (ABI parameter ID 37: `string_material`).
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum StringMaterial {
+    /// Phosphor Bronze (92/8 Cu-Sn + P): warm, rich, balanced midrange with smooth silky upper harmonics.
+    PhosphorBronze = 0,
+    /// 80/20 Bronze (80/20 Cu-Zn): brighter, snappier attack transient with crisp bell-like 2.5-6 kHz sparkle.
+    Bronze8020 = 1,
+}
+
+impl StringMaterial {
+    pub fn from_index(idx: i32) -> Self {
+        match idx {
+            1 => Self::Bronze8020,
+            _ => Self::PhosphorBronze,
+        }
+    }
+}
+
 #[derive(Copy, Clone, Debug)]
 pub struct StringProfile {
     pub inharmonicity_b: f32,

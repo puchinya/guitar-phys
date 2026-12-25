@@ -17,6 +17,8 @@ plugin interface GuitarPhys {
   enum GuitarModel { steel_dreadnought steel_fingerstyle steel_bright_pick nylon_classical }
   enum StringMode { strict_6string poly_fallback }
   enum TuningPreset { standard drop_d dadgad open_g open_d }
+  enum BodyWood { rosewood mahogany }
+  enum StringMaterial { phosphor_bronze bronze_80_20 }
 
   // Output & master
   parameter master_gain: Norm { id: 1 default: 0.72 range: 0.0..1.0 automation: sample_accurate modulation: control smoothing: 6ms }
@@ -63,7 +65,11 @@ plugin interface GuitarPhys {
   parameter strum_humanize: Norm { id: 32 default: 0.35 range: 0.0..1.0 automation: sample_accurate modulation: control }
   parameter chord_change_gap: Norm { id: 33 default: 0.40 range: 0.0..1.0 automation: sample_accurate modulation: control }
 
-  // Studio room ambience (4-channel Hadamard FDN)
+  // Studio room ambience (8-channel Hadamard FDN + diffused ER)
   parameter room_mix: Norm { id: 34 default: 0.35 range: 0.0..1.0 automation: sample_accurate modulation: control }
   parameter room_size: Norm { id: 35 default: 0.45 range: 0.0..1.0 automation: none modulation: none }
+
+  // Tonewood & string alloy selection
+  parameter body_wood: Enum<BodyWood> { id: 36 default: rosewood automation: none modulation: none }
+  parameter string_material: Enum<StringMaterial> { id: 37 default: phosphor_bronze automation: none modulation: none }
 }

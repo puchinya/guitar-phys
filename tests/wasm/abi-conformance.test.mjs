@@ -238,7 +238,26 @@ assert.ok(bytesEqual(new Uint8Array(r1.outSamplesL.buffer), new Uint8Array(r2.ou
 const rFinger = runRender(2);
 const rBright = runRender(3);
 const rNylon = runRender(4);
+const rDreadRwBronze = runRender(5);
+const rDreadMhPb = runRender(6);
+const rDreadMhBronze = runRender(7);
+const rOmRwBronze = runRender(8);
+const rOmMhPb = runRender(9);
+const rOmMhBronze = runRender(10);
+
+assert.ok(
+  !bytesEqual(new Uint8Array(r1.outSamplesL.buffer), new Uint8Array(rDreadMhPb.outSamplesL.buffer)),
+  "Rosewood vs Mahogany presets must render distinct audio"
+);
+assert.ok(
+  !bytesEqual(new Uint8Array(r1.outSamplesL.buffer), new Uint8Array(rDreadRwBronze.outSamplesL.buffer)),
+  "Phosphor Bronze vs 80/20 Bronze presets must render distinct audio"
+);
+assert.ok(
+  !bytesEqual(new Uint8Array(rDreadMhPb.outSamplesL.buffer), new Uint8Array(rDreadMhBronze.outSamplesL.buffer)),
+  "Mahogany + PB vs Mahogany + 80/20 Bronze presets must render distinct audio"
+);
 
 console.log(
-  `PASS: guitar-phys.wasm ABI 1.0 conformance (${wasmBytes.length} bytes, 0 imports, peak=${r1.peak.toFixed(4)}, finger=${rFinger.peak.toFixed(4)}, bright=${rBright.peak.toFixed(4)}, nylon=${rNylon.peak.toFixed(4)})`
+  `PASS: guitar-phys.wasm ABI 1.0 conformance (${wasmBytes.length} bytes, 0 imports, 10 presets, peak=${r1.peak.toFixed(4)}, finger=${rFinger.peak.toFixed(4)}, bright=${rBright.peak.toFixed(4)}, nylon=${rNylon.peak.toFixed(4)}, mh_pb=${rDreadMhPb.peak.toFixed(4)}, mh_80=${rDreadMhBronze.peak.toFixed(4)}, om_rw_80=${rOmRwBronze.peak.toFixed(4)}, om_mh_pb=${rOmMhPb.peak.toFixed(4)}, om_mh_80=${rOmMhBronze.peak.toFixed(4)})`
 );
