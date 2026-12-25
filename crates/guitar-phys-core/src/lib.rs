@@ -11,6 +11,8 @@ pub mod strum;
 
 use allocator::StringAllocator;
 use body_convolver::BodyConvolver;
+use generated_body_irs::body_ir_by_profile_and_wood;
+#[cfg(test)]
 use generated_body_irs::body_ir_by_profile_id;
 use generated_profiles::{profile_by_id, PROFILE_STEEL_DREADNOUGHT};
 use math::{abs_f32, clamp, exp_f32, sanitize, tanh_f32, Rng};
@@ -524,9 +526,11 @@ impl GuitarEngine {
                 self.body_dirty = true;
             }
             GuitarParamId::BodyWood => {
-                self.params.body_wood = BodyWood::from_index((v + 0.5) as i32);
-                self.body_air_dirty = true;
-                self.body_fast_dirty = true;
+                let wood = BodyWood::from_index((v + 0.5) as i32);
+                if wood != self.params.body_wood {
+                    self.params.body_wood = wood;
+                    self.body_dirty = true;
+                }
             }
             GuitarParamId::StringMaterial => {
                 self.params.string_material = StringMaterial::from_index((v + 0.5) as i32);
@@ -568,8 +572,8 @@ impl GuitarEngine {
     fn update_body_mode_resonators(&mut self) {
         let sr = self.sample_rate.max(8_000.0);
         let size_freq_scale = 1.0 + (0.55 - clamp(self.params.body_size, 0.0, 1.0)) * 0.24;
-        let wood_a0_mul = if self.params.body_wood == BodyWood::Mahogany { 1.025 } else { 1.0 };
-        let wood_t1_mul = if self.params.body_wood == BodyWood::Mahogany { 1.02 } else { 1.0 };
+        let wood_a0_mul = if self.params.body_wood == BodyWood::Mahogany { 1.032 } else { 1.0 };
+        let wood_t1_mul = if self.params.body_wood == BodyWood::Mahogany { 1.020 } else { 1.0 };
         let freqs = [
             clamp(self.profile.body.mode_freq_hz[0] * size_freq_scale * wood_a0_mul, 55.0, 220.0),
             clamp(self.profile.body.mode_freq_hz[1] * size_freq_scale * wood_t1_mul, 110.0, 380.0),
@@ -584,13 +588,8 @@ impl GuitarEngine {
     }
 
     fn reconfigure_body(&mut self) {
-        let ir = body_ir_by_profile_id(self.profile.id);
-        self.body.set_body_wood(
-            self.params.body_wood,
-            self.params.body_size,
-            self.params.body_air_resonance,
-            self.params.body_brightness,
-        );
+        let ir = body_ir_by_profile_and_wood(self.profile.id, self.params.body_wood);
+        self.body.set_body_wood(self.params.body_wood);
         self.body.configure(
             self.sample_rate,
             self.profile.id,
@@ -764,12 +763,7 @@ impl GuitarEngine {
             self.reconfigure_body();
         } else {
             if self.body_air_dirty {
-                self.body.set_body_wood(
-                    self.params.body_wood,
-                    self.params.body_size,
-                    self.params.body_air_resonance,
-                    self.params.body_brightness,
-                );
+                self.body.update_air_filter(self.params.body_size, self.params.body_air_resonance);
                 self.update_body_mode_resonators();
                 self.body_air_dirty = false;
             }
@@ -788,9 +782,9 @@ impl GuitarEngine {
         let size_freq_scale = 1.0 + (0.55 - clamp(self.params.body_size, 0.0, 1.0)) * 0.24;
         let is_mahogany = self.params.body_wood == BodyWood::Mahogany;
         let body_modes_hz = [
-            self.profile.body.mode_freq_hz[0] * size_freq_scale * if is_mahogany { 1.025 } else { 1.0 },
-            self.profile.body.mode_freq_hz[1] * size_freq_scale * if is_mahogany { 1.02 } else { 1.0 },
-            self.profile.body.mode_freq_hz[2] * size_freq_scale * if is_mahogany { 1.04 } else { 1.0 },
+            self.profile.body.mode_freq_hz[0] * size_freq_scale * if is_mahogany { 1.032 } else { 1.0 },
+            self.profile.body.mode_freq_hz[1] * size_freq_scale * if is_mahogany { 1.020 } else { 1.0 },
+            self.profile.body.mode_freq_hz[2] * size_freq_scale * if is_mahogany { 1.055 } else { 1.0 },
         ];
         let gp = GlobalStringParams {
             string_damping: self.params.string_damping,
@@ -2631,6 +2625,31 @@ mod tests {
 
     #[test]
     fn test_body_wood_and_string_material_selection() {
+        // 0. Verify dedicated Mahogany 128ms Body IR differs physically from Rosewood IR
+        //    (tighter low/HF tail decay & distinct woody time-domain response)
+        let ir_rw = body_ir_by_profile_and_wood(1, BodyWood::Rosewood);
+        let ir_mh = body_ir_by_profile_and_wood(1, BodyWood::Mahogany);
+        assert_eq!(ir_rw.left.len(), 6144);
+        assert_eq!(ir_mh.left.len(), 6144);
+        let tail_energy = |ir: &generated_body_irs::BodyIrData, start: usize, end: usize| -> f32 {
+            (start..end)
+                .map(|i| {
+                    let l = ir.left[i] as f32 * ir.scale;
+                    let r = ir.right[i] as f32 * ir.scale;
+                    l * l + r * r
+                })
+                .sum::<f32>()
+                .sqrt()
+        };
+        let rw_tail = tail_energy(ir_rw, 2400, 5600);
+        let mh_tail = tail_energy(ir_mh, 2400, 5600);
+        assert!(
+            mh_tail < rw_tail,
+            "Mahogany dedicated IR should decay tighter/drier in the 50-116ms tail than Rosewood: mh={} vs rw={}",
+            mh_tail,
+            rw_tail
+        );
+
         let render_combo = |wood: BodyWood, alloy: StringMaterial| -> (Vec<f32>, Vec<f32>) {
             let mut eng = new_boxed_engine(&PROFILE_STEEL_DREADNOUGHT);
             eng.prepare(48_000.0, 128);

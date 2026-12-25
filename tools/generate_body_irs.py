@@ -24,22 +24,22 @@ ROOT = Path(__file__).resolve().parents[1]
 OUT_RS = ROOT / "crates" / "guitar-phys-core" / "src" / "generated_body_irs.rs"
 
 
-def band_target_gain(freq: float, kind: str) -> float:
+def band_target_gain(freq: float, kind: str, wood: str = "rosewood") -> float:
     """Calibrated acoustic guitar body-radiation magnitude envelope (mic vs bridge force)."""
     # Steep subsonic rolloff below Helmholtz A0
     if freq < 55.0:
         return 0.04 * (freq / 55.0) ** 3
 
     if kind == "steel_dreadnought":
-        # Real studio-miked all-solid Sitka Spruce + Mahogany/Rosewood Dreadnought (Yamaha FG/FSX5 & Martin D-28):
+        # Real studio-miked all-solid Sitka Spruce + Indian Rosewood Dreadnought (Martin D-28):
         # Deep warm A0 chest, authentic A0/T1,1 wooden-box notch, lush T(1,1) spruce bloom, de-boxed 345Hz,
-        # rich singing mahogany 650-1600Hz, alive phosphor-bronze 2.5-4.5kHz sparkle, silky condenser top!
+        # rich singing 650-1600Hz, alive phosphor-bronze 2.5-4.5kHz sparkle, silky condenser top!
         a0_f, t1_f, b1_f = 98.0, 192.0, 250.0
         a0_db, dip_db, t1_db = 7.2, -5.8, 6.2
         box_dip_db, mid_wood_db, shimmer_db, air_cut_hz = -3.4, 2.6, 3.0, 6400.0
     elif kind == "steel_fingerstyle":
-        # Intimate studio-miked Concert/OM Fingerstyle (Yamaha FSX5 / OM-28 — warm solo guitar like Tsubasa):
-        # Round enveloping A0+T(1,1) chest warmth, crisp wooden anti-resonance, singing mahogany mids,
+        # Intimate studio-miked Concert/OM Fingerstyle (OM-28):
+        # Round enveloping A0+T(1,1) chest warmth, crisp wooden anti-resonance, singing wood mids,
         # unmistakable steel-string 2.4-4.5kHz bell & tactile clarity without brittle 5.5kHz spike!
         a0_f, t1_f, b1_f = 103.0, 200.0, 262.0
         a0_db, dip_db, t1_db = 6.8, -5.2, 6.4
@@ -54,6 +54,21 @@ def band_target_gain(freq: float, kind: str) -> float:
         a0_f, t1_f, b1_f = 99.0, 195.0, 254.0
         a0_db, dip_db, t1_db = 5.4, -5.0, 5.2
         box_dip_db, mid_wood_db, shimmer_db, air_cut_hz = -3.0, 2.0, 3.8, 7200.0
+
+    is_mahogany = (wood == "mahogany")
+    if is_mahogany:
+        # Honduran/African Mahogany back & sides (Martin D-18 / OM-18):
+        # Lighter, stiffer back raises A0/B1 slightly, tightens low-end bloom, fills lower-mid scoop with
+        # punchy dry woody fundamental focus (450-1250 Hz), and tames metallic overtone shimmer above 2.5 kHz.
+        a0_f *= 1.032
+        t1_f *= 1.020
+        b1_f *= 1.055
+        a0_db -= 1.6
+        dip_db += 0.9
+        box_dip_db += 1.4
+        mid_wood_db += 2.3
+        shimmer_db -= 1.5
+        air_cut_hz *= 0.88
 
     # Log-frequency smooth bell contributions (in dB)
     def bell_db(f: float, fc: float, width_oct: float, gain_db: float) -> float:
@@ -73,10 +88,11 @@ def band_target_gain(freq: float, kind: str) -> float:
     db += bell_db(freq, b1_f, 0.24, t1_db * 0.58)
     # Natural de-boxing dip around 345 Hz (removes cardboard/synth honk, opens up stereo clarity!)
     db += bell_db(freq, 345.0, 0.34, box_dip_db)
-    # Singing solid mahogany/spruce midrange formants (680-1500 Hz; balanced so H1 stays richer than H2/H3!)
-    db += bell_db(freq, 720.0, 0.48, mid_wood_db)
+    # Singing solid tonewood midrange formants (warmer 640 Hz focus on Mahogany vs 720 Hz on Rosewood)
+    mid_fc = 640.0 if is_mahogany else 720.0
+    db += bell_db(freq, mid_fc, 0.48, mid_wood_db)
     db += bell_db(freq, 1480.0, 0.44, mid_wood_db * 0.55)
-    # Alive phosphor-bronze steel-string bell & fingernail presence (2.4-4.2 kHz — warm & crisp, never brittle!)
+    # Alive steel-string bell & fingernail presence (2.4-4.2 kHz — warm & crisp, never brittle!)
     db += bell_db(freq, 2950.0, 0.56, shimmer_db)
     # Large-diaphragm condenser silky HF rolloff above air_cut_hz
     if freq > air_cut_hz * 0.62:
@@ -86,10 +102,11 @@ def band_target_gain(freq: float, kind: str) -> float:
     return 10.0 ** (db / 20.0)
 
 
-def synthesize_body_ir(kind: str, seed: int) -> tuple[list[float], list[float]]:
+def synthesize_body_ir(kind: str, seed: int, wood: str = "rosewood") -> tuple[list[float], list[float]]:
     rng = random.Random(seed)
     ir_l = [0.0] * IR_LEN
     ir_r = [0.0] * IR_LEN
+    is_mahogany = (wood == "mahogany")
 
     # 1. Explicit measured low-order coupled cavity & soundboard modes (< 760 Hz)
     # Authentic higher Q (13..20) reproduces the unmistakable hollow spruce/mahogany wooden box bloom!
@@ -142,7 +159,24 @@ def synthesize_body_ir(kind: str, seed: int) -> tuple[list[float], list[float]]:
             (700.0, 10.8, 0.78,  0.68, -0.62, 0.26),
         ]
 
-    # 2. High-density orthotropic spruce/cedar/rosewood plate modal field (760 Hz .. 11,400 Hz, ~410 modes)
+    if is_mahogany:
+        # Physically reshape low-order cavity/back/mid modes for Honduran Mahogany back & sides:
+        # - A0 (idx 0) & B1 (idx 2): higher stiffness frequency, tighter lower-Q decay (punchy, non-boomy bass)
+        # - T(1,1) (idx 1): direct, slightly quicker spruce-on-mahogany punch
+        # - 350-760 Hz wood dipoles (idx >= 3): stronger woody midrange body & quicker initial attack
+        mh_modes = []
+        for idx, (mf, mq, mamp, mpl, mpr, marr) in enumerate(low_modes):
+            if idx == 0:
+                mh_modes.append((mf * 1.032, mq * 0.78, mamp * 0.88, mpl, mpr, marr * 0.94))
+            elif idx == 1:
+                mh_modes.append((mf * 1.020, mq * 0.90, mamp * 1.02, mpl, mpr, marr * 0.95))
+            elif idx == 2:
+                mh_modes.append((mf * 1.055, mq * 0.78, mamp * 1.06, mpl, mpr, marr * 0.90))
+            else:
+                mh_modes.append((mf * 1.025, mq * 0.94, mamp * 1.24, mpl, mpr, marr * 0.92))
+        low_modes = mh_modes
+
+    # 2. High-density orthotropic spruce/cedar/tonewood plate modal field (760 Hz .. 11,400 Hz, ~400 modes)
     # Incorporates realistic non-uniform bracing cluster density and log-normal wood Q variance in 760-3500 Hz
     # so the 2-25 ms wooden body texture feels organic rather than uniformly synthetic.
     plate_modes = []
@@ -151,14 +185,23 @@ def synthesize_body_ir(kind: str, seed: int) -> tuple[list[float], list[float]]:
     while f < 11_400.0:
         step_hz = max(9.0, min(35.0, 7.8 + 0.0053 * f))
         freq = f + rng.uniform(-0.38, 0.38) * step_hz
-        # Realistic spruce/cedar wood damping: Q falls smoothly with frequency so >2.5 kHz decays cleanly in <5 ms
-        # while 760-2200 Hz wood-plate formants carry richer 10-25 ms organic body bloom.
-        q_base = 12.2 * ((800.0 / max(freq, 400.0)) ** 0.50)
-        q_jitter = math.exp(rng.uniform(-0.24, 0.24))
-        q = max(3.5, min(15.5, q_base * q_jitter))
+        # Realistic tonewood internal damping:
+        # - Rosewood: high HF modal Q -> lingering 10-40 ms overtone shimmer curtain
+        # - Mahogany: stronger HF internal damping above 1.8 kHz -> dry, fast-settling woody fundamental punch!
+        if is_mahogany:
+            if freq < 1800.0:
+                q_base = 11.4 * ((800.0 / max(freq, 400.0)) ** 0.52)
+            else:
+                q_base = 9.0 * ((800.0 / max(freq, 400.0)) ** 0.68)
+            q_jitter = math.exp(rng.uniform(-0.22, 0.22))
+            q = max(2.6, min(14.0, q_base * q_jitter))
+        else:
+            q_base = 12.2 * ((800.0 / max(freq, 400.0)) ** 0.50)
+            q_jitter = math.exp(rng.uniform(-0.24, 0.24))
+            q = max(3.5, min(15.5, q_base * q_jitter))
 
         # Envelope gain shaped by calibrated acoustic guitar body transfer curve
-        env_g = band_target_gain(freq, kind)
+        env_g = band_target_gain(freq, kind, wood)
         # Mode overlap factor: bandwidth = freq / Q; scale so incoherent sum of overlapping modes tracks env_g!
         bw_hz = freq / q
         overlap = max(1.0, bw_hz / step_hz)
@@ -210,7 +253,7 @@ def synthesize_body_ir(kind: str, seed: int) -> tuple[list[float], list[float]]:
         "steel_fingerstyle": 0.108,
         "steel_bright_pick": 0.118,
         "nylon_classical": 0.088,
-    }[kind]
+    }[kind] * (1.12 if is_mahogany else 1.0)
     for n in range(48):
         t_ms = n / (SR * 0.001)
         pulse = (t_ms / 0.08) * math.exp(1.0 - t_ms / 0.08) * math.exp(-t_ms / 0.30)
@@ -219,16 +262,19 @@ def synthesize_body_ir(kind: str, seed: int) -> tuple[list[float], list[float]]:
             ir_r[n + 2] += direct_gain * pulse * 0.94
 
     # 4. Warm low-passed wood-cabinet body bloom only (NO raw HF slap-echo copies!)
-    # Smooth time-varying darkening after 5.2 ms preserves 10-25 ms woody mid bloom while eliminating HF tail grain.
-    a_tail = math.exp(-2.0 * math.pi * 1420.0 / SR)
+    # Mahogany settles faster into dry woody warmth (1120 Hz after 3.6 ms) vs Rosewood's longer shimmer (1420 Hz after 5.2 ms).
+    tail_hz = 1120.0 if is_mahogany else 1420.0
+    tail_start_ms = 3.6 if is_mahogany else 5.2
+    tail_span_ms = 7.5 if is_mahogany else 10.5
+    a_tail = math.exp(-2.0 * math.pi * tail_hz / SR)
     st_l = 0.0
     st_r = 0.0
     for n in range(IR_LEN):
         st_l = (1.0 - a_tail) * ir_l[n] + a_tail * st_l
         st_r = (1.0 - a_tail) * ir_r[n] + a_tail * st_r
         t_ms = n / (SR * 0.001)
-        if t_ms > 5.2:
-            blend = min(1.0, (t_ms - 5.2) / 10.5)
+        if t_ms > tail_start_ms:
+            blend = min(1.0, (t_ms - tail_start_ms) / tail_span_ms)
             ir_l[n] = ir_l[n] * (1.0 - blend) + st_l * blend
             ir_r[n] = ir_r[n] * (1.0 - blend) + st_r * blend
 
@@ -295,7 +341,7 @@ def synthesize_body_ir(kind: str, seed: int) -> tuple[list[float], list[float]]:
     # Eliminates all zero-phase pre-ringing so the spruce soundboard transient hits razor-tight at t=0.
     log_corr = [0.0 + 0.0j] * FFT_N
     for k in range(1, half_n + 1):
-        target = band_target_gain(freqs[k], kind)
+        target = band_target_gain(freqs[k], kind, wood)
         corr = target / max(smooth_mag[k], 0.08)
         corr = max(0.18, min(3.8, corr))
         lc = math.log(corr)
@@ -367,7 +413,8 @@ def synthesize_body_ir(kind: str, seed: int) -> tuple[list[float], list[float]]:
     mags_db = [20.0 * math.log10(max(m * norm, 1e-9)) for m in mags]
     spec_str = " ".join(f"{f}Hz:{db:+4.1f}" for f, db in zip(probe_freqs, mags_db))
     peak = max(max(abs(x) for x in ir_l), max(abs(x) for x in ir_r))
-    print(f"Body IR [{kind:<18}] modes={len(all_modes)} peak={peak:.3f} | {spec_str}")
+    label = f"{kind}_{wood}" if is_mahogany else kind
+    print(f"Body IR [{label:<26}] modes={len(all_modes)} peak={peak:.3f} | {spec_str}")
 
     return ir_l, ir_r
 
@@ -389,13 +436,19 @@ def format_i16_array(vals: list[int]) -> str:
 
 def generate_body_irs_rs() -> str:
     specs = [
-        (1, "steel_dreadnought", 0xD280_1934),
-        (2, "steel_fingerstyle", 0x0028_1929),
-        (3, "steel_bright_pick", 0x7A10_2026),
-        (4, "nylon_classical",   0xC1A5_51CA),
+        (1, "steel_dreadnought", "rosewood", 0xD280_1934),
+        (2, "steel_fingerstyle", "rosewood", 0x0028_1929),
+        (3, "steel_bright_pick", "rosewood", 0x7A10_2026),
+        (4, "nylon_classical",   "rosewood", 0xC1A5_51CA),
+        (1, "steel_dreadnought", "mahogany", 0xD180_1934),
+        (2, "steel_fingerstyle", "mahogany", 0x0018_1929),
+        (3, "steel_bright_pick", "mahogany", 0x7A18_2026),
+        (4, "nylon_classical",   "mahogany", 0xC1A8_51CA),
     ]
     lines = [
         "// @generated by tools/generate_body_irs.py. Do not edit by hand.",
+        "use crate::profile::BodyWood;",
+        "",
         f"pub const BODY_IR_LEN: usize = {IR_LEN};",
         "",
         "pub struct BodyIrData {",
@@ -405,10 +458,11 @@ def generate_body_irs_rs() -> str:
         "}",
         "",
     ]
-    for _pid, key, seed in specs:
-        ir_l, ir_r = synthesize_body_ir(key, seed)
+    for _pid, key, wood, seed in specs:
+        ir_l, ir_r = synthesize_body_ir(key, seed, wood)
         scale, ql, qr = quantize_i16(ir_l, ir_r)
-        cname = f"BODY_IR_{key.upper()}"
+        suffix = "_MAHOGANY" if wood == "mahogany" else ""
+        cname = f"BODY_IR_{key.upper()}{suffix}"
         lines.append(f"pub static {cname}: BodyIrData = BodyIrData {{")
         lines.append(f"    scale: {scale!r}f32,")
         lines.append("    left: [")
@@ -426,6 +480,16 @@ def generate_body_irs_rs() -> str:
     lines.append("        3 => &BODY_IR_STEEL_BRIGHT_PICK,")
     lines.append("        4 => &BODY_IR_NYLON_CLASSICAL,")
     lines.append("        _ => &BODY_IR_STEEL_DREADNOUGHT,")
+    lines.append("    }")
+    lines.append("}")
+    lines.append("")
+    lines.append("pub fn body_ir_by_profile_and_wood(id: u32, wood: BodyWood) -> &'static BodyIrData {")
+    lines.append("    match (id, wood) {")
+    lines.append("        (2, BodyWood::Mahogany) => &BODY_IR_STEEL_FINGERSTYLE_MAHOGANY,")
+    lines.append("        (3, BodyWood::Mahogany) => &BODY_IR_STEEL_BRIGHT_PICK_MAHOGANY,")
+    lines.append("        (4, BodyWood::Mahogany) => &BODY_IR_NYLON_CLASSICAL_MAHOGANY,")
+    lines.append("        (_, BodyWood::Mahogany) => &BODY_IR_STEEL_DREADNOUGHT_MAHOGANY,")
+    lines.append("        _ => body_ir_by_profile_id(id),")
     lines.append("    }")
     lines.append("}")
     lines.append("")

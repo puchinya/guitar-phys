@@ -36,6 +36,7 @@ const DIFF3_LEN: usize = 896; // ~7.9 ms input diffuser allpass stage 3
 pub struct BodyConvolver {
     sample_rate: f32,
     loaded_profile_id: u32,
+    loaded_body_wood: BodyWood,
     loaded_sr: f32,
     loaded_body_size: f32,
 
@@ -92,21 +93,8 @@ pub struct BodyConvolver {
     air_y1_r: f32,
     air_y2_r: f32,
 
-    // Back & side tonewood acoustic shaping biquad (Rosewood reference vs Mahogany woody 620 Hz midrange)
+    // Active back & side tonewood material (selects dedicated Rosewood vs Mahogany 6144-tap Body IR)
     body_wood: BodyWood,
-    wood_b0: f32,
-    wood_b1: f32,
-    wood_b2: f32,
-    wood_a1: f32,
-    wood_a2: f32,
-    wood_x1_l: f32,
-    wood_x2_l: f32,
-    wood_y1_l: f32,
-    wood_y2_l: f32,
-    wood_x1_r: f32,
-    wood_x2_r: f32,
-    wood_y1_r: f32,
-    wood_y2_r: f32,
 
     // Real-time high-shelf brightness tilt state (L/R)
     shelf_a: f32,
@@ -194,6 +182,7 @@ impl BodyConvolver {
         Self {
             sample_rate: 48_000.0,
             loaded_profile_id: 0,
+            loaded_body_wood: BodyWood::Rosewood,
             loaded_sr: 0.0,
             loaded_body_size: -1.0,
             tw_cos: [0.0; PART_LEN],
@@ -234,19 +223,6 @@ impl BodyConvolver {
             air_y1_r: 0.0,
             air_y2_r: 0.0,
             body_wood: BodyWood::Rosewood,
-            wood_b0: 1.0,
-            wood_b1: 0.0,
-            wood_b2: 0.0,
-            wood_a1: 0.0,
-            wood_a2: 0.0,
-            wood_x1_l: 0.0,
-            wood_x2_l: 0.0,
-            wood_y1_l: 0.0,
-            wood_y2_l: 0.0,
-            wood_x1_r: 0.0,
-            wood_x2_r: 0.0,
-            wood_y1_r: 0.0,
-            wood_y2_r: 0.0,
             shelf_a: 0.72,
             shelf_gain: 0.0,
             shelf_lp_l: 0.0,
@@ -349,14 +325,6 @@ impl BodyConvolver {
         self.air_x2_r = 0.0;
         self.air_y1_r = 0.0;
         self.air_y2_r = 0.0;
-        self.wood_x1_l = 0.0;
-        self.wood_x2_l = 0.0;
-        self.wood_y1_l = 0.0;
-        self.wood_y2_l = 0.0;
-        self.wood_x1_r = 0.0;
-        self.wood_x2_r = 0.0;
-        self.wood_y1_r = 0.0;
-        self.wood_y2_r = 0.0;
         self.shelf_lp_l = 0.0;
         self.shelf_lp_r = 0.0;
         self.prox_lp_l = 0.0;
@@ -607,6 +575,7 @@ impl BodyConvolver {
         let sr = clamp(sample_rate, 8_000.0, 192_000.0);
         let bs = clamp(body_size, 0.0, 1.0);
         if self.loaded_profile_id == profile_id
+            && self.loaded_body_wood == self.body_wood
             && (self.loaded_sr - sr).abs() < 1.0
             && (self.loaded_body_size - bs).abs() < 0.002
             && self.twiddles_ready
@@ -615,6 +584,7 @@ impl BodyConvolver {
         }
         self.ensure_twiddles();
         self.loaded_profile_id = profile_id;
+        self.loaded_body_wood = self.body_wood;
         self.loaded_sr = sr;
         self.loaded_body_size = bs;
 
@@ -728,8 +698,7 @@ impl BodyConvolver {
         self.stereo_width_target = clamp(stereo_width, 0.0, 1.0);
         self.mic_blend_target = clamp(mic_blend, 0.0, 1.0);
         self.room_mix_target = clamp(room_mix, 0.0, 1.0);
-        let wood_shelf_bias = if self.body_wood == BodyWood::Mahogany { -0.15 } else { 0.0 };
-        self.shelf_gain_target = (clamp(body_brightness, 0.0, 1.0) - 0.60) * 0.72 + wood_shelf_bias;
+        self.shelf_gain_target = (clamp(body_brightness, 0.0, 1.0) - 0.60) * 0.72;
         if !self.params_initialized {
             self.body_mix = self.body_mix_target;
             self.stereo_width = self.stereo_width_target;
@@ -740,31 +709,20 @@ impl BodyConvolver {
         }
     }
 
-    /// Select back & side tonewood material (`Rosewood` vs `Mahogany`) and update A0/mid/shelf shaping.
-    pub fn set_body_wood(
-        &mut self,
-        wood: BodyWood,
-        body_size: f32,
-        air_resonance: f32,
-        body_brightness: f32,
-    ) {
+    /// Select active back & side tonewood material (call before `configure` to load dedicated Rosewood/Mahogany IR).
+    pub fn set_body_wood(&mut self, wood: BodyWood) {
         self.body_wood = wood;
-        self.update_air_filter(body_size, air_resonance);
-        let wood_shelf_bias = if wood == BodyWood::Mahogany { -0.15 } else { 0.0 };
-        self.shelf_gain_target = (clamp(body_brightness, 0.0, 1.0) - 0.60) * 0.72 + wood_shelf_bias;
     }
 
-    /// Update the Helmholtz A0 air-resonance trim and back/side tonewood peaking biquads without touching IR or FDN delays.
+    /// Update the Helmholtz A0 air-resonance trim biquad without touching IR or FDN delays.
     pub fn update_air_filter(&mut self, body_size: f32, air_resonance: f32) {
-        let is_mahogany = self.body_wood == BodyWood::Mahogany;
-        let wood_freq_mul = if is_mahogany { 1.035 } else { 1.0 };
-        let wood_air_db = if is_mahogany { -1.3 } else { 0.0 };
+        let wood_freq_mul = if self.body_wood == BodyWood::Mahogany { 1.032 } else { 1.0 };
         let air_freq = clamp(
             100.0 * wood_freq_mul * (1.0 + (0.55 - clamp(body_size, 0.0, 1.0)) * 0.28),
             65.0,
             165.0,
         );
-        let air_db = (clamp(air_resonance, 0.0, 1.0) - 0.52) * 8.4 + wood_air_db;
+        let air_db = (clamp(air_resonance, 0.0, 1.0) - 0.52) * 8.4;
         let a_lin = exp_f32(air_db * 0.057564627); // 10^(dB/40)
         let w0 = TWO_PI * air_freq / self.sample_rate;
         let cos_w0 = cos_f32(w0);
@@ -781,33 +739,6 @@ impl BodyConvolver {
         self.air_b2 = b2 * inv_a0;
         self.air_a1 = a1 * inv_a0;
         self.air_a2 = a2 * inv_a0;
-
-        if is_mahogany {
-            // Honduran/African Mahogany back & sides: focused, dry woody midrange punch (+2.4 dB @ 620 Hz, Q=1.15)
-            let w_wood = TWO_PI * clamp(620.0, 200.0, self.sample_rate * 0.25) / self.sample_rate;
-            let cw = cos_f32(w_wood);
-            let aw = sin_f32(w_wood) / (2.0 * 1.15);
-            let a_w = exp_f32(2.4 * 0.057564627); // +2.4 dB
-            let wb0 = 1.0 + aw * a_w;
-            let wb1 = -2.0 * cw;
-            let wb2 = 1.0 - aw * a_w;
-            let wa0 = 1.0 + aw / a_w;
-            let wa1 = -2.0 * cw;
-            let wa2 = 1.0 - aw / a_w;
-            let inv_wa0 = 1.0 / wa0;
-            self.wood_b0 = wb0 * inv_wa0;
-            self.wood_b1 = wb1 * inv_wa0;
-            self.wood_b2 = wb2 * inv_wa0;
-            self.wood_a1 = wa1 * inv_wa0;
-            self.wood_a2 = wa2 * inv_wa0;
-        } else {
-            // Indian Rosewood back & sides: full-spectrum reference curve (deep A0 + sparkling top)
-            self.wood_b0 = 1.0;
-            self.wood_b1 = 0.0;
-            self.wood_b2 = 0.0;
-            self.wood_a1 = 0.0;
-            self.wood_a2 = 0.0;
-        }
     }
 
     pub fn configure(
@@ -1247,50 +1178,18 @@ impl BodyConvolver {
             self.air_y1_l = f32x4_extract_lane::<0>(v_air);
             self.air_y1_r = f32x4_extract_lane::<1>(v_air);
 
-            // Back & side tonewood peaking filter (bypassed at zero cost for Rosewood; active for Mahogany)
-            let v_wood = if self.body_wood == BodyWood::Mahogany {
-                let vw_x1 = f32x4(self.wood_x1_l, self.wood_x1_r, 0.0, 0.0);
-                let vw_x2 = f32x4(self.wood_x2_l, self.wood_x2_r, 0.0, 0.0);
-                let vw_y1 = f32x4(self.wood_y1_l, self.wood_y1_r, 0.0, 0.0);
-                let vw_y2 = f32x4(self.wood_y2_l, self.wood_y2_r, 0.0, 0.0);
-                let vw = sanitize_f32x4(f32x4_sub(
-                    f32x4_sub(
-                        f32x4_add(
-                            f32x4_add(
-                                f32x4_mul(f32x4_splat(self.wood_b0), v_air),
-                                f32x4_mul(f32x4_splat(self.wood_b1), vw_x1),
-                            ),
-                            f32x4_mul(f32x4_splat(self.wood_b2), vw_x2),
-                        ),
-                        f32x4_mul(f32x4_splat(self.wood_a1), vw_y1),
-                    ),
-                    f32x4_mul(f32x4_splat(self.wood_a2), vw_y2),
-                ));
-                self.wood_x2_l = self.wood_x1_l;
-                self.wood_x2_r = self.wood_x1_r;
-                self.wood_x1_l = self.air_y1_l;
-                self.wood_x1_r = self.air_y1_r;
-                self.wood_y2_l = self.wood_y1_l;
-                self.wood_y2_r = self.wood_y1_r;
-                self.wood_y1_l = f32x4_extract_lane::<0>(vw);
-                self.wood_y1_r = f32x4_extract_lane::<1>(vw);
-                vw
-            } else {
-                v_air
-            };
-
             // Smooth high-shelf brightness trim (L/R SIMD)
             let v_sh_a = f32x4_splat(self.shelf_a);
             let v_sh_b = f32x4_splat(1.0 - self.shelf_a);
             let v_sh_lp = f32x4_add(
-                f32x4_mul(v_sh_b, v_wood),
+                f32x4_mul(v_sh_b, v_air),
                 f32x4_mul(v_sh_a, f32x4(self.shelf_lp_l, self.shelf_lp_r, 0.0, 0.0)),
             );
             self.shelf_lp_l = f32x4_extract_lane::<0>(v_sh_lp);
             self.shelf_lp_r = f32x4_extract_lane::<1>(v_sh_lp);
             let v_out = f32x4_add(
-                v_wood,
-                f32x4_mul(f32x4_sub(v_wood, v_sh_lp), f32x4_splat(self.shelf_gain)),
+                v_air,
+                f32x4_mul(f32x4_sub(v_air, v_sh_lp), f32x4_splat(self.shelf_gain)),
             );
 
             // FDN input HPF + LPF (L/R SIMD)
@@ -1369,27 +1268,6 @@ impl BodyConvolver {
             self.air_y2_r = self.air_y1_r;
             self.air_y1_r = sanitize(ar);
             out_r = self.air_y1_r;
-
-            // Back & side tonewood peaking filter (bypassed at zero cost for Rosewood; active for Mahogany)
-            if self.body_wood == BodyWood::Mahogany {
-                let wl = self.wood_b0 * out_l + self.wood_b1 * self.wood_x1_l + self.wood_b2 * self.wood_x2_l
-                    - self.wood_a1 * self.wood_y1_l
-                    - self.wood_a2 * self.wood_y2_l;
-                self.wood_x2_l = self.wood_x1_l;
-                self.wood_x1_l = out_l;
-                self.wood_y2_l = self.wood_y1_l;
-                self.wood_y1_l = sanitize(wl);
-                out_l = self.wood_y1_l;
-
-                let wr = self.wood_b0 * out_r + self.wood_b1 * self.wood_x1_r + self.wood_b2 * self.wood_x2_r
-                    - self.wood_a1 * self.wood_y1_r
-                    - self.wood_a2 * self.wood_y2_r;
-                self.wood_x2_r = self.wood_x1_r;
-                self.wood_x1_r = out_r;
-                self.wood_y2_r = self.wood_y1_r;
-                self.wood_y1_r = sanitize(wr);
-                out_r = self.wood_y1_r;
-            }
 
             // Smooth high-shelf brightness trim
             self.shelf_lp_l = (1.0 - self.shelf_a) * out_l + self.shelf_a * self.shelf_lp_l;
