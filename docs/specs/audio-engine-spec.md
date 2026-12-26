@@ -2,7 +2,7 @@
 
 - **プラグイン ID**: `net.puchinya.soraotodsl.guitar-phys`
 - **プラグイン名**: `GuitarPhys`
-- **バージョン**: `1.0.0`
+- **バージョン**: `1.0.1`
 - **準拠 ABI**: soraotoDSL Plugin ABI 1.0 (`soraoto.plugin.v1`, `0x00010000`)
 - **正本定義**: [descriptor.json](../../metadata/descriptor.json), [interface.soraoto](../../metadata/interface.soraoto), [presets.json](../../metadata/presets.json)
 - **関連文書**: [ドキュメント目次](../README.md) / [物理モデル・数理仕様書](physical-model-spec.md) / [実装・最適化設計書](../design/dsp-architecture.md)

@@ -32,7 +32,8 @@ const COMB_BUF_MASK: usize = COMB_BUF_LEN - 1;
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 #[repr(u32)]
 pub enum Articulation {
-    Normal = 1,
+    /// `from_id` also takes 1, its number in the ABI. It is 0 so that zeroed memory is a valid string.
+    Normal = 0,
     Hammer = 2,
     Pull = 3,
     Slide = 4,
@@ -356,206 +357,100 @@ pub struct PhysicalString {
 
 impl PhysicalString {
     pub const fn new(string_index: usize) -> Self {
-        Self {
-            string_index,
-            sample_rate: 48_000.0,
-            ring_y: [0.0; WG_BUF_LEN + 4],
-            ring_x: [0.0; WG_BUF_LEN + 4],
-            write_idx: 0,
-            comb_buf: [0.0; COMB_BUF_LEN],
-            comb_write: 0,
-            lp_y: 0.0,
-            lp_y2: 0.0,
-            lp_x: 0.0,
-            lp_x2: 0.0,
-            fric_x1_y: 0.0,
-            fric_x2_y: 0.0,
-            fric_x1_x: 0.0,
-            fric_x2_x: 0.0,
-            hf_smooth_y: 0.09,
-            hf_smooth_x: 0.05,
-            g_smooth_y: 0.995,
-            g_smooth_x: 0.997,
-            disp_x1_y: [0.0; 2],
-            disp_y1_y: [0.0; 2],
-            disp_x1_x: [0.0; 2],
-            disp_y1_x: [0.0; 2],
-            disp2_x1_y: 0.0,
-            disp2_x2_y: 0.0,
-            disp2_y1_y: 0.0,
-            disp2_y2_y: 0.0,
-            disp2_x1_x: 0.0,
-            disp2_x2_x: 0.0,
-            disp2_y1_x: 0.0,
-            disp2_y2_x: 0.0,
-            active: false,
-            has_energy: false,
-            note_held: false,
-            active_event_id: 0,
-            current_fret: 0,
-            open_pitch: match string_index {
-                0 => 64.0,
-                1 => 59.0,
-                2 => 55.0,
-                3 => 50.0,
-                4 => 45.0,
-                _ => 40.0,
-            },
-            base_pitch: 64.0,
-            target_pitch: 64.0,
-            current_pitch: 64.0,
-            pitch_slew_per_sample: 0.0,
-            drift_cents: 0.0,
-            pm_smooth: 0.0,
-            bend_target: 0.0,
-            bend_current: 0.0,
-            vibrato_target: 0.0,
-            vibrato_expr: 0.0,
-            vibrato_phase: 0.0,
-            pressure_expr: 0.0,
-            brightness_expr: 0.5,
-            last_slide_fret: 0,
-            slide_fret_damp_samples: 0,
-            release_vel: 0.5,
-            symp_muted: false,
-            articulation: Articulation::Normal,
-            let_ring: false,
-            note_palm_mute: 0.0,
-            is_dead_or_brush: false,
-            staccato: false,
-            hard_mute_remaining: 0,
-            hard_mute_total: 1,
-            hard_mute_env: 1.0,
-            hard_mute_decay: 0.985,
-            harmonic_comb_delay: 0.0,
-            harmonic_comb_mix: 0.0,
-            harmonic_comb_decay: 0.0,
-            exc_total_samples: 0,
-            exc_pos: 0,
-            exc_slip_ratio: 0.84,
-            pluck_count: 0,
-            exc_amp_y: 0.0,
-            exc_amp_x: 0.0,
-            exc_polarity: 1.0,
-            exc_pick_pos: 0.20,
-            exc_comb_depth: 0.88,
-            exc_lpf_a: 0.5,
-            exc_lpf_state: 0.0,
-            exc_lpf_state2: 0.0,
-            exc_noise_gain: 0.0,
-            exc_noise_samples: 0,
-            exc_noise_total: 1,
-            exc_noise_hp_prev: 0.0,
-            exc_noise_lp_state: 0.0,
-            exc_air_lp_state: 0.0,
-            exc_chirp_phase: 0.0,
-            exc_chirp_inc: 0.0,
-            exc_chirp_sweep: 0.0,
-            exc_chirp_amt: 0.0,
-            exc_nail_gain: 0.0,
-            exc_nail_delay_samples: 0,
-            exc_nail_samples: 0,
-            exc_nail_total: 1,
-            exc_nail_freq_scale: 1.0,
-            exc_nail_lpf_a: 0.65,
-            exc_nail_lp_state: 0.0,
-            comb_flush_samples: 0,
-            comb_dirty_samples: 0,
-            repluck_damp_samples: 0,
-            repluck_damp_total: 1,
-            pending_body_tap: 0.0,
-            buzz_env: 0.0,
-            buzz_bp_x1: 0.0,
-            buzz_bp_x2: 0.0,
-            buzz_bp_y1: 0.0,
-            buzz_bp_y2: 0.0,
-            // Exact 48 kHz defaults; recalculated for any SR in `prepare()`
-            bend_alpha: 0.015,
-            vib_alpha: 0.0008505,
-            hf_slew: 0.005483,
-            env_alpha: 0.0008505,
-            air_lp_a: 0.76,
-            squeak_decay: 0.9975,
-            xfade_decay: 0.980,
-            tap_decay: 0.82,
-            harm_comb_decay_sr: 0.994,
-            buzz_att: 0.0535,
-            buzz_rel: 0.00587,
-            sr_fric_scale: 1.0,
-            disp2_cos_tp: 0.9980,
-            phantom_hp_a: 0.9148,
-            phantom_lp_a: 0.6578,
-            phantom_hp_state: 0.0,
-            phantom_lp_state: 0.0,
-            cached_fret_stiff: 1.0,
-            cached_fret_len_scale: 1.0,
-            buzz_r: 0.95,
-            buzz_a1: -1.8,
-            buzz_a2: 0.9025,
-            squeak_cached_freq: -1.0,
-            squeak_cached_q: -1.0,
-            squeak_cached_bronze: false,
-            squeak_r: 0.94,
-            squeak_w1: 0.30,
-            squeak_c1: 0.955,
-            squeak_s1: 0.295,
-            squeak_a2: 0.8836,
-            squeak_r2: 0.93,
-            squeak_w2: 0.48,
-            squeak_c2: 0.887,
-            squeak_s2: 0.462,
-            squeak_a2_2: 0.8649,
-            lift_lp_a: 0.89,
-            cache_pitch_valid: false,
-            cached_pitch: 64.0,
-            cached_f0_y: 329.62756,
-            cached_period_y: 48_000.0 / 329.62756,
-            cached_pitch_hf_scale: 1.0,
-            cached_body_couple: 0.0,
-            cached_body_modes: [0.0; 3],
-            cached_tf_y: -1.0,
-            cached_tf_x: -1.0,
-            cached_g_y: 0.995,
-            cached_g_x: 0.997,
-            cached_disp_c: 0.0,
-            cached_disp_f0: -1.0,
-            cached_tau_disp: 4.0,
-            cached_inv_f0_pol: 1.0 / 329.62756,
-            cached_hf_stage_y: -1.0,
-            cached_hf_stage_x: -1.0,
-            cached_lp_f0: -1.0,
-            cached_tau_lp_y: 0.0,
-            cached_tau_lp_x: 0.0,
-            squeak_env: 0.0,
-            squeak_smooth: 0.0,
-            squeak_sweep: 0.0,
-            squeak_mod_phase: 0.0,
-            squeak_bp_y1: 0.0,
-            squeak_bp_y2: 0.0,
-            squeak_bp_x1: 0.0,
-            squeak_bp_x2: 0.0,
-            squeak2_bp_y1: 0.0,
-            squeak2_bp_y2: 0.0,
-            squeak2_bp_x1: 0.0,
-            squeak2_bp_x2: 0.0,
-            lift_samples: 0,
-            lift_total: 1,
-            lift_amp: 0.0,
-            lift_phase: 0.0,
-            lift_phase_inc: 0.02,
-            lift_lp_state: 0.0,
-            prev_bridge_out: 0.0,
-            prev_bridge_out2: 0.0,
-            xfade_tail: 0.0,
-            xfade_vel: 0.0,
-            energy_sq_lp: 0.0,
-            energy_env: 0.0,
-            glide_sq_lp: 0.0,
-            glide_env: 0.0,
-            age_samples: 0,
-            quiet_samples: 0,
-            velocity_last: 0.8,
-        }
+        // SAFETY: all-zero bytes are a value of this type.
+        let mut new: Self = unsafe { core::mem::zeroed() };
+        new.init(string_index);
+        new
+    }
+
+    /// Makes `self` what `new` returns without a copy on the stack, for hosts with a small one that keep it in static memory.
+    pub const fn init(&mut self, string_index: usize) {
+        // SAFETY: all-zero bytes are a value of this type: numbers, booleans, and enums that have a value 0.
+        unsafe { core::ptr::write_bytes(self as *mut Self, 0, 1) };
+        self.string_index = string_index;
+        self.sample_rate = 48_000.0;
+        self.ring_y = [0.0; WG_BUF_LEN + 4];
+        self.ring_x = [0.0; WG_BUF_LEN + 4];
+        self.hf_smooth_y = 0.09;
+        self.hf_smooth_x = 0.05;
+        self.g_smooth_y = 0.995;
+        self.g_smooth_x = 0.997;
+        self.open_pitch = match string_index {
+            0 => 64.0,
+            1 => 59.0,
+            2 => 55.0,
+            3 => 50.0,
+            4 => 45.0,
+            _ => 40.0,
+        };
+        self.base_pitch = 64.0;
+        self.target_pitch = 64.0;
+        self.current_pitch = 64.0;
+        self.brightness_expr = 0.5;
+        self.release_vel = 0.5;
+        self.hard_mute_total = 1;
+        self.hard_mute_env = 1.0;
+        self.hard_mute_decay = 0.985;
+        self.exc_slip_ratio = 0.84;
+        self.exc_polarity = 1.0;
+        self.exc_pick_pos = 0.20;
+        self.exc_comb_depth = 0.88;
+        self.exc_lpf_a = 0.5;
+        self.exc_noise_total = 1;
+        self.exc_nail_total = 1;
+        self.exc_nail_freq_scale = 1.0;
+        self.exc_nail_lpf_a = 0.65;
+        self.repluck_damp_total = 1;
+        self.bend_alpha = 0.015;
+        self.vib_alpha = 0.0008505;
+        self.hf_slew = 0.005483;
+        self.env_alpha = 0.0008505;
+        self.air_lp_a = 0.76;
+        self.squeak_decay = 0.9975;
+        self.xfade_decay = 0.980;
+        self.tap_decay = 0.82;
+        self.harm_comb_decay_sr = 0.994;
+        self.buzz_att = 0.0535;
+        self.buzz_rel = 0.00587;
+        self.sr_fric_scale = 1.0;
+        self.disp2_cos_tp = 0.9980;
+        self.phantom_hp_a = 0.9148;
+        self.phantom_lp_a = 0.6578;
+        self.cached_fret_stiff = 1.0;
+        self.cached_fret_len_scale = 1.0;
+        self.buzz_r = 0.95;
+        self.buzz_a1 = -1.8;
+        self.buzz_a2 = 0.9025;
+        self.squeak_cached_freq = -1.0;
+        self.squeak_cached_q = -1.0;
+        self.squeak_r = 0.94;
+        self.squeak_w1 = 0.30;
+        self.squeak_c1 = 0.955;
+        self.squeak_s1 = 0.295;
+        self.squeak_a2 = 0.8836;
+        self.squeak_r2 = 0.93;
+        self.squeak_w2 = 0.48;
+        self.squeak_c2 = 0.887;
+        self.squeak_s2 = 0.462;
+        self.squeak_a2_2 = 0.8649;
+        self.lift_lp_a = 0.89;
+        self.cached_pitch = 64.0;
+        self.cached_f0_y = 329.62756;
+        self.cached_period_y = 48_000.0 / 329.62756;
+        self.cached_pitch_hf_scale = 1.0;
+        self.cached_tf_y = -1.0;
+        self.cached_tf_x = -1.0;
+        self.cached_g_y = 0.995;
+        self.cached_g_x = 0.997;
+        self.cached_disp_f0 = -1.0;
+        self.cached_tau_disp = 4.0;
+        self.cached_inv_f0_pol = 1.0 / 329.62756;
+        self.cached_hf_stage_y = -1.0;
+        self.cached_hf_stage_x = -1.0;
+        self.cached_lp_f0 = -1.0;
+        self.lift_total = 1;
+        self.lift_phase_inc = 0.02;
+        self.velocity_last = 0.8;
     }
 
     pub fn prepare(&mut self, sample_rate: f32) {
@@ -1420,6 +1315,11 @@ impl PhysicalString {
         // Smooth per-sample exponential decay to -65 dB over `samples` -> zero mid-cycle bass chop click!
         self.hard_mute_decay = exp_f32(-7.5 / (samples as f32));
         self.pending_body_tap += touch_tap;
+    }
+
+    /// The pitch that the string has now, in semitones, without bend and vibrato.
+    pub fn current_pitch(&self) -> f32 {
+        self.current_pitch
     }
 
     pub fn set_bend(&mut self, semitones: f32) {
@@ -2502,6 +2402,8 @@ impl PhysicalString {
             self.squeak_env *= self.squeak_decay;
             self.squeak_sweep *= self.squeak_decay;
         } else {
+            // Too quiet to hear, or turned off. Without this the string would never sleep.
+            self.squeak_env = 0.0;
             self.squeak_smooth = 0.0;
             self.squeak_sweep = 0.0;
         }
