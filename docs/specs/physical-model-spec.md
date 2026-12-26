@@ -1,6 +1,6 @@
 # GuitarPhys 物理モデル・数理仕様書
 
-- **対象音源**: `GuitarPhys`（`net.puchinya.soraotodsl.guitar-phys`, `v1.0.0`）
+- **対象音源**: `GuitarPhys`（`net.puchinya.soraotodsl.guitar-phys`, `v1.0.1`）
 - **関連文書**: [ドキュメント目次](../README.md) / [音源仕様書（ABI・パラメータ・プリセット）](audio-engine-spec.md) / [v1.0.0 完了仕様書](v1-finish-line.md) / [実装・最適化設計書](../design/dsp-architecture.md)
 
 本書は `GuitarPhys` が満たすべき物理モデリング構造と、各音響モジュールの数理仕様（WHAT）を定義する。具体的な実装構成・最適化・ソースファイル配置（HOW）は [実装・最適化設計書](../design/dsp-architecture.md) を参照。

@@ -217,158 +217,75 @@ pub struct BodyConvolver {
 
 impl BodyConvolver {
     pub const fn new() -> Self {
-        Self {
-            sample_rate: 48_000.0,
-            loaded_profile_id: 0,
-            loaded_body_wood: BodyWood::Rosewood,
-            loaded_sr: 0.0,
-            loaded_body_size: -1.0,
-            tw_cos: [0.0; PART_LEN],
-            tw_sin: [0.0; PART_LEN],
-            tw_stage_cos: [0.0; FFT_LEN],
-            tw_stage_sin: [0.0; FFT_LEN],
-            twiddles_ready: false,
-            h0_rev_l: [0.0; PART_LEN],
-            h0_rev_r: [0.0; PART_LEN],
-            ir_re_l: [[0.0; FREQ_BINS]; TAIL_PARTS],
-            ir_im_l: [[0.0; FREQ_BINS]; TAIL_PARTS],
-            ir_re_r: [[0.0; FREQ_BINS]; TAIL_PARTS],
-            ir_im_r: [[0.0; FREQ_BINS]; TAIL_PARTS],
-            hist: [0.0; FFT_LEN],
-            hist_w: 0,
-            prev_in: [0.0; PART_LEN],
-            curr_in: [0.0; PART_LEN],
-            block_pos: 0,
-            fdl_re: [[0.0; FREQ_BINS]; TAIL_PARTS],
-            fdl_im: [[0.0; FREQ_BINS]; TAIL_PARTS],
-            fdl_head: 0,
-            tail_l: [0.0; PART_LEN],
-            tail_r: [0.0; PART_LEN],
-            tap_lpf_state: 0.0,
-            tap_lpf_state2: 0.0,
-            tap_lpf_a: 0.94,
-            air_b0: 1.0,
-            air_b1: 0.0,
-            air_b2: 0.0,
-            air_a1: 0.0,
-            air_a2: 0.0,
-            air_x1_l: 0.0,
-            air_x2_l: 0.0,
-            air_y1_l: 0.0,
-            air_y2_l: 0.0,
-            air_x1_r: 0.0,
-            air_x2_r: 0.0,
-            air_y1_r: 0.0,
-            air_y2_r: 0.0,
-            body_wood: BodyWood::Rosewood,
-            base_a0_hz: 98.0,
-            base_t1_hz: 192.0,
-            base_dip_hz: 356.0,
-            rock_g: 0.005,
-            rock_a1: -1.98,
-            rock_a2: 0.99,
-            rock_x1: 0.0,
-            rock_x2: 0.0,
-            rock_y1: 0.0,
-            rock_y2: 0.0,
-            tilt_hp_a: 0.969,
-            tilt_lp_a: 0.641,
-            tilt_hp_st: 0.0,
-            tilt_lp_st: 0.0,
-            golpe_g: [0.001, 0.003],
-            golpe_a1: [-1.997, -1.991],
-            golpe_a2: [0.998, 0.994],
-            golpe_x1: [0.0; 2],
-            golpe_x2: [0.0; 2],
-            golpe_y1: [0.0; 2],
-            golpe_y2: [0.0; 2],
-            sr_ext_gain: 0.0,
-            sr_ext_g: [0.0002, 0.0004],
-            sr_ext_a1: [-1.999, -1.998],
-            sr_ext_a2: [0.9996, 0.9992],
-            sr_ext_x1: [0.0; 2],
-            sr_ext_x2: [0.0; 2],
-            sr_ext_y1: [0.0; 2],
-            sr_ext_y2: [0.0; 2],
-            shelf_a: 0.72,
-            shelf_gain: 0.0,
-            shelf_lp_l: 0.0,
-            shelf_lp_r: 0.0,
-            body_drive_gain: 0.90,
-            direct_feed_gain: 0.22,
-            body_mix_target: 0.84,
-            body_mix: 0.84,
-            stereo_width_target: 0.62,
-            stereo_width: 0.62,
-            mic_blend_target: 0.54,
-            mic_blend: 0.54,
-            room_mix_target: 0.35,
-            room_mix: 0.35,
-            room_size: 0.45,
-            shelf_gain_target: 0.0,
-            param_slew: 0.008,
-            params_initialized: false,
-            prox_lp_a: 0.976,
-            prox_lp_l: 0.0,
-            itd_xover_a: 0.966,
-            itd_lp_l: 0.0,
-            itd_lp_r: 0.0,
-            itd_buf_l: [0.0; ITD_BUF_LEN],
-            itd_buf_r: [0.0; ITD_BUF_LEN],
-            itd_write: 0,
-            dc_r: 0.9975,
-            dc_x1_l: 0.0,
-            dc_y1_l: 0.0,
-            dc_x1_r: 0.0,
-            dc_y1_r: 0.0,
-            diff1_l: [0.0; DIFF1_LEN],
-            diff1_r: [0.0; DIFF1_LEN],
-            diff1_idx: 0,
-            diff1_len: 149,
-            diff2_l: [0.0; DIFF2_LEN],
-            diff2_r: [0.0; DIFF2_LEN],
-            diff2_idx: 0,
-            diff2_len: 257,
-            diff3_l: [0.0; DIFF3_LEN],
-            diff3_r: [0.0; DIFF3_LEN],
-            diff3_idx: 0,
-            diff3_len: 379,
-            er_lp_a: 0.75,
-            er_lp_l: 0.0,
-            er_lp_r: 0.0,
-            er_buf_l: [0.0; ER_BUF_LEN],
-            er_buf_r: [0.0; ER_BUF_LEN],
-            er_write: 0,
-            er_taps_l: [319, 529, 739, 1009],
-            er_taps_r: [373, 593, 811, 1087],
-            fdn_buf: [[0.0; FDN_BUF_LEN]; FDN_CH],
-            fdn_idx: [0; FDN_CH],
-            fdn_len: [769, 953, 1153, 1367, 1597, 1847, 2111, 2383],
-            fdn_gain: [0.72, 0.68, 0.63, 0.58, 0.53, 0.48, 0.44, 0.39],
-            fdn_lp: [0.0; FDN_CH],
-            fdn_mod_phase: [
-                0.0,
-                0.7853982,
-                1.5707964,
-                2.3561945,
-                3.1415927,
-                3.9269908,
-                4.712389,
-                5.497787,
-            ],
-            fdn_mod_inc: [
-                0.000025, 0.000030, 0.000036, 0.000042, 0.000048, 0.000054, 0.000060, 0.000068,
-            ],
-            fdn_lp_a: [0.76, 0.78, 0.80, 0.82, 0.83, 0.85, 0.86, 0.88],
-            fdn_in_lp_l: 0.0,
-            fdn_in_lp_r: 0.0,
-            fdn_in_lp_a: 0.80,
-            fdn_hp_l: 0.0,
-            fdn_hp_r: 0.0,
-            fdn_hp_a: 0.98,
-            energy_a: 0.992,
-            out_energy: 0.0,
-        }
+        // SAFETY: all-zero bytes are a value of this type.
+        let mut new: Self = unsafe { core::mem::zeroed() };
+        new.init();
+        new
+    }
+
+    /// Makes `self` what `new` returns without a copy on the stack, for hosts with a small one that keep it in static memory.
+    pub const fn init(&mut self) {
+        // SAFETY: all-zero bytes are a value of this type: numbers, booleans, and enums that have a value 0.
+        unsafe { core::ptr::write_bytes(self as *mut Self, 0, 1) };
+        self.sample_rate = 48_000.0;
+        self.loaded_body_size = -1.0;
+        self.tap_lpf_a = 0.94;
+        self.air_b0 = 1.0;
+        self.base_a0_hz = 98.0;
+        self.base_t1_hz = 192.0;
+        self.base_dip_hz = 356.0;
+        self.rock_g = 0.005;
+        self.rock_a1 = -1.98;
+        self.rock_a2 = 0.99;
+        self.tilt_hp_a = 0.969;
+        self.tilt_lp_a = 0.641;
+        self.golpe_g = [0.001, 0.003];
+        self.golpe_a1 = [-1.997, -1.991];
+        self.golpe_a2 = [0.998, 0.994];
+        self.sr_ext_g = [0.0002, 0.0004];
+        self.sr_ext_a1 = [-1.999, -1.998];
+        self.sr_ext_a2 = [0.9996, 0.9992];
+        self.shelf_a = 0.72;
+        self.body_drive_gain = 0.90;
+        self.direct_feed_gain = 0.22;
+        self.body_mix_target = 0.84;
+        self.body_mix = 0.84;
+        self.stereo_width_target = 0.62;
+        self.stereo_width = 0.62;
+        self.mic_blend_target = 0.54;
+        self.mic_blend = 0.54;
+        self.room_mix_target = 0.35;
+        self.room_mix = 0.35;
+        self.room_size = 0.45;
+        self.param_slew = 0.008;
+        self.prox_lp_a = 0.976;
+        self.itd_xover_a = 0.966;
+        self.dc_r = 0.9975;
+        self.diff1_len = 149;
+        self.diff2_len = 257;
+        self.diff3_len = 379;
+        self.er_lp_a = 0.75;
+        self.er_taps_l = [319, 529, 739, 1009];
+        self.er_taps_r = [373, 593, 811, 1087];
+        self.fdn_len = [769, 953, 1153, 1367, 1597, 1847, 2111, 2383];
+        self.fdn_gain = [0.72, 0.68, 0.63, 0.58, 0.53, 0.48, 0.44, 0.39];
+        self.fdn_mod_phase = [
+            0.0,
+            0.7853982,
+            1.5707964,
+            2.3561945,
+            3.1415927,
+            3.9269908,
+            4.712389,
+            5.497787,
+        ];
+        self.fdn_mod_inc = [
+            0.000025, 0.000030, 0.000036, 0.000042, 0.000048, 0.000054, 0.000060, 0.000068,
+        ];
+        self.fdn_lp_a = [0.76, 0.78, 0.80, 0.82, 0.83, 0.85, 0.86, 0.88];
+        self.fdn_in_lp_a = 0.80;
+        self.fdn_hp_a = 0.98;
+        self.energy_a = 0.992;
     }
 
     pub fn reset(&mut self) {

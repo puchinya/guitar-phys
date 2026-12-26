@@ -2996,4 +2996,59 @@ mod tests {
             );
         }
     }
+
+    fn play_slide(eng: &mut GuitarEngine, seconds: usize) -> Vec<f32> {
+        let on = |event_id, pitch_semitones, articulation| GuitarEvent::NoteOn {
+            event_id,
+            pitch_semitones,
+            velocity: 0.8,
+            articulation,
+            string: Some(6),
+            fret: None,
+            pick_direction: PickDirection::Down,
+            harmonic_node: 0,
+        };
+        let mut sound = Vec::new();
+        let (mut l, mut r) = ([0.0f32; 128], [0.0f32; 128]);
+        for block in 0..seconds * 375 {
+            match block {
+                0 => eng.handle_event(on(1, 43.0, Articulation::Normal)),
+                100 => eng.handle_event(on(2, 50.0, Articulation::Slide)),
+                200 => eng.handle_event(GuitarEvent::NoteOff { event_id: 2, release_velocity: 0.5 }),
+                _ => {}
+            }
+            eng.process_block(&mut l, &mut r);
+            sound.extend_from_slice(&l);
+        }
+        sound
+    }
+
+    #[test]
+    fn test_parts_made_in_place_play_like_new_ones() {
+        let mut new = new_boxed_engine(&PROFILE_STEEL_DREADNOUGHT);
+        new.prepare(48_000.0, 128);
+        let mut in_place = new_boxed_engine(&PROFILE_STEEL_DREADNOUGHT);
+        // Leaves something behind in every part.
+        in_place.prepare(48_000.0, 128);
+        play_slide(&mut in_place, 1);
+        for (i, s) in in_place.strings.iter_mut().enumerate() {
+            s.init(i);
+        }
+        in_place.body.init();
+        in_place.prepare(48_000.0, 128);
+        in_place.reset(0x1234);
+        new.reset(0x1234);
+        assert!((new.strings[1].current_pitch() - in_place.strings[1].current_pitch()).abs() < 1e-6);
+        assert_eq!(play_slide(&mut new, 1), play_slide(&mut in_place, 1));
+        assert!((new.strings[5].current_pitch() - 50.0).abs() < 0.5);
+    }
+
+    #[test]
+    fn test_string_sleeps_after_a_slide_without_squeak() {
+        let mut eng = new_boxed_engine(&PROFILE_STEEL_DREADNOUGHT);
+        eng.prepare(48_000.0, 128);
+        eng.set_plain_parameter(GuitarParamId::SqueakLevel, 0.0);
+        play_slide(&mut eng, 20);
+        assert!(!eng.strings[5].active);
+    }
 }

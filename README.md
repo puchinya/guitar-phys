@@ -1,6 +1,6 @@
 # GuitarPhys
 
-`#![no_std]` Rust（`wasm32-unknown-unknown` + `simd128`）で実装された 6 弦物理モデリング・アコースティックギター音源（`v1.0.0`）。**soraotoDSL Plugin ABI 1.0 (`soraoto.plugin.v1`)** に準拠し、`soraoto_dsl` と `vscode-guitar-dsl` の双方で動作します（将来的な Rust 製 `SuperSynth` への組み込みも想定した ABI 非依存コア設計）。
+`#![no_std]` Rust（`wasm32-unknown-unknown` + `simd128`）で実装された 6 弦物理モデリング・アコースティックギター音源（`v1.0.1`）。**soraotoDSL Plugin ABI 1.0 (`soraoto.plugin.v1`)** に準拠し、`soraoto_dsl` と `vscode-guitar-dsl` の双方で動作します（将来的な Rust 製 `SuperSynth` への組み込みも想定した ABI 非依存コア設計）。
 
 ## 主な特徴
 
@@ -35,7 +35,7 @@
 python3 tools/generate_metadata.py
 python3 tools/generate_body_irs.py
 
-# 2. ネイティブ Rust ユニット＆音響回帰テストを実行（全 34 テスト）
+# 2. ネイティブ Rust ユニット＆音響回帰テストを実行（全 36 テスト）
 cargo test -p soraoto-plugin-abi -p guitar-phys-core
 
 # 3. Core Wasm（simd128・ホストインポート 0）をビルドしカスタムセクションを埋込
